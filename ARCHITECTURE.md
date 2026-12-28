@@ -46,7 +46,18 @@ Group work by the resource that must serialize I/O. A receiver with a shared res
 
 Each binding gets a new generation. Validate it before accepting data, errors or detachments. Rebinding one address leaves sibling addresses intact. A replacement worker waits for the previous reader on the same endpoint to exit before opening it. This wait runs outside the coordinator. Retries inside the same worker keep the existing binding.
 
-Today each physical integration uses a single-address HID session. The registry supports simulated shared routes. A real multi-device receiver still needs protocol-specific addressing and reply dispatch.
+Each current integration uses a single-address HID session. The VT3S Pro V2 receiver exposes independent collections for telemetry, command output and responses. The session matches these collections by Windows container ID. This match identifies the receiver only. A real multi-device receiver still needs protocol-specific addressing and reply dispatch.
+
+### Device commands
+
+Route explicit device actions through [DeviceCommand](src-tauri/src/command.rs). Add an enum variant, a typed response and adapter support when introducing a new operation. Reuse the coordinator events, session queue, deadlines and result handling. Allocate a worker per independent communication resource. Features sharing a response channel share its worker.
+
+1. Vue submits a logical ID, binding generation and typed action. Opening, refreshing or closing a page never requests configuration.
+2. The coordinator checks the active binding, reporting state, adapter availability and capability. A disconnect or incompatible link revokes queued and in-flight access. Recovery requires a new request.
+3. The worker checks a single deadline, including queue time, before each exchange and retry. Reject abandoned requests before the first write. After a write begins, finish verification within the same deadline while the binding remains valid. Never retry a write blindly. The deadline stops subsequent I/O. It cannot interrupt an OS call already blocked inside HIDAPI.
+4. Return the operation result and any verified observation independently. Commit valid readback even on a mismatch. Discard observations from retired bindings. If a write may have happened without reliable confirmation, report an unconfirmed change and let the user reread the device.
+
+For [DPI](src-tauri/src/dpi.rs), the revision covers profile, selected stage and both axes of each enabled stage. The receiver adapter enables edits only on a reported 2.4 GHz link. The UI exposes one value and invalidates an editor that conflicts with newer telemetry. The [protocol notes](docs/vt3s-pro-v2.md) describe partial writes and physical verification.
 
 ## Capabilities and state
 
@@ -61,7 +72,7 @@ Keep four questions independent.
 
 Rust enums and TypeScript discriminated unions describe shared capabilities. Device category controls presentation. Manufacturer is display metadata. Reevaluate capabilities when a binding, configuration or adaptation changes. Ordinary telemetry reuses the profile.
 
-The current capabilities are battery and DPI. The mouse declares DPI read access before its first report and has no write operation. Polling rate exists in the sample model for replay coverage. Neither adapter advertises a polling-rate control.
+The current capabilities are battery and DPI. The VT3S Pro V2 receiver supports DPI adjustment. Its wired profile remains read-only. Polling rate exists in the sample model for replay coverage. Neither adapter advertises a polling-rate control.
 
 ### Atomic updates
 
@@ -119,13 +130,11 @@ Probe matching is first-match. Check VID, PID, usage page, usage and any necessa
 
 ### Deferred decisions
 
-Introduce commands with the first verified hardware write. Validate the logical target, current binding, supported operation and parameters at execution time. Route the request through the owning session. Publish the observed result after protocol acknowledgement or readback. A successful send alone cannot confirm a setting.
-
 Keep direct HID access in the session until a second transport demonstrates a shared contract. Dynamic plugins, universal settings schemas and generated pages remain deferred. Reuse a common abstraction once actual integrations establish what they share.
 
 ## Verification
 
-Run the checks relevant to the change from the repository root.
+Run the checks relevant to the change from the repository root. The DPI interaction test runs in headless Chrome with simulated IPC. Set `CHROME_PATH` if Chrome is installed outside the default Windows location. CI requires this test.
 
 ```sh
 pnpm test

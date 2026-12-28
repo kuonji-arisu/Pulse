@@ -1,7 +1,8 @@
 use crate::{
     adapters::{identify, Mode},
+    command::{self, CommandError},
     core::{
-        identity::{Binding, EndpointId, Route},
+        identity::{Binding, DeviceId, EndpointId, Route},
         state::{Connection, DeviceUpdate},
         Commit, Device, Registry,
     },
@@ -19,6 +20,13 @@ use std::{
     time::{Duration, Instant},
 };
 pub enum Event {
+    Command(DeviceId, u64, command::Request),
+    Completed(
+        Binding,
+        std::sync::Weak<()>,
+        command::Outcome,
+        command::Sender,
+    ),
     Topology,
     PreferencesChanged,
     Removed(String, Instant),
@@ -34,6 +42,30 @@ struct Monitor {
     retiring: HashMap<EndpointId, JoinHandle<()>>,
 }
 impl Monitor {
+    fn dispatch(&self, id: &DeviceId, generation: u64, request: command::Request) {
+        let session = self
+            .registry
+            .command_target(id, generation, &request.command)
+            .and_then(|binding| {
+                self.sessions
+                    .get(&binding.route.endpoint)
+                    .filter(|s| s.binding == binding)
+            });
+        let Some(session) = session else {
+            let _ = request.reply.send(Err(CommandError::Unavailable));
+            return;
+        };
+        session.dispatch(request);
+    }
+    fn revoke(&mut self, binding: Binding) {
+        if let Some(session) = self
+            .sessions
+            .get_mut(&binding.route.endpoint)
+            .filter(|s| s.binding == binding)
+        {
+            session.revoke_commands();
+        }
+    }
     fn retire(&mut self, endpoint: EndpointId) {
         let session = self.sessions.remove(&endpoint).unwrap();
         self.registry.remove(session.binding);
@@ -76,7 +108,7 @@ impl Monitor {
             let session = Session::start(
                 api.clone(),
                 info.clone(),
-                adapter.mode,
+                adapter,
                 binding,
                 tx.clone(),
                 self.retiring.remove(&endpoint),
@@ -122,6 +154,26 @@ pub fn run(
             rx.recv_timeout(remaining)
         };
         let commit = match event {
+            Ok(Event::Command(id, generation, request)) => {
+                monitor.dispatch(&id, generation, request);
+                continue;
+            }
+            Ok(Event::Completed(binding, lease, outcome, reply)) => {
+                if lease.upgrade().is_none() || !monitor.registry.accepts_result(binding) {
+                    let _ = reply.send(Err(CommandError::Unavailable));
+                    continue;
+                }
+                let commit = outcome.observation.and_then(|u| {
+                    monitor
+                        .registry
+                        .commit(binding, u, crate::session::timestamp())
+                });
+                let _ = reply.send(outcome.reply);
+                if commit.is_none() {
+                    continue;
+                }
+                commit
+            }
             Ok(Event::Removed(path, at)) => {
                 deadline = deadline.min(Instant::now() + Duration::from_millis(350));
                 let Some(endpoint) = monitor.sessions.iter().find_map(|(id, s)| {
@@ -140,12 +192,16 @@ pub fn run(
             }
 
             Ok(Event::Sample(binding, update, time)) => {
+                if update.commands_available == Some(false) {
+                    monitor.revoke(binding)
+                }
                 let Some(commit) = monitor.registry.commit(binding, update, time) else {
                     continue;
                 };
                 Some(commit)
             }
             Ok(Event::Status(binding, status)) => {
+                monitor.revoke(binding);
                 if !monitor.registry.status(binding, status) {
                     continue;
                 }

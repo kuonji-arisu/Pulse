@@ -585,3 +585,81 @@ fn threshold_change_reuses_samples_and_rearms_at_full_charge() {
     r.commit(b, battery(99, false), 4);
     assert_eq!(delivered(&mut a, &r, p, 4), Some(99));
 }
+
+#[test]
+fn dpi_commands_require_the_current_writable_binding() {
+    let mut r = Registry::default();
+    let adapter = crate::adapters::vt3s_pro_v2::WIRELESS;
+    let profile = adapter.profile();
+    let command = crate::command::DeviceCommand::Dpi(crate::dpi::Action::Inspect);
+    let Mode::Stream(parse) = adapter.mode else {
+        panic!()
+    };
+    let mut report = [0; 19];
+    report[..9].copy_from_slice(&[7, 64, 1, 32, 3, 32, 3, 1, 48]);
+    let path = route(b"receiver");
+    let first = r.bind(path, profile, None);
+    let id = r.snapshot()[0].id.clone();
+    assert_eq!(r.command_target(&id, first.generation, &command), None);
+    r.commit(first, parse(&report).unwrap(), 1);
+    assert_eq!(
+        r.command_target(&id, first.generation, &command),
+        Some(first)
+    );
+    assert_eq!(
+        serde_json::to_value(&r.snapshot()[0]).unwrap()["commandsAvailable"],
+        true
+    );
+    for link in [1, 2, 15] {
+        report[1] = link;
+        r.commit(first, parse(&report).unwrap(), 2);
+        assert!(!r.accepts_result(first));
+        assert_eq!(r.command_target(&id, first.generation, &command), None);
+    }
+    report[1] = 0;
+    let next = r.bind(path, profile, None);
+    r.commit(next, parse(&report).unwrap(), 2);
+    assert_eq!(r.command_target(&id, first.generation, &command), None);
+    let cable = r.bind(path, MOUSE.profile(), None);
+    r.commit(cable, parse(&report).unwrap(), 3);
+    assert_eq!(r.command_target(&id, cable.generation, &command), None);
+}
+
+#[test]
+#[ignore = "requires one connected VT3S Pro V2 receiver, reads settings only"]
+fn receiver_dpi_readback() {
+    use crate::{
+        command::{DeviceCommand, Request, Response},
+        dpi,
+        monitor::Event,
+        session::Session,
+    };
+    use std::{
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
+    let api = Arc::new(hidapi::HidApi::new().unwrap());
+    let mut matches = api.device_list().filter(|d| {
+        crate::adapters::identify(d).is_some_and(|a| a.execute.is_some() && a.model == MOUSE.model)
+    });
+    let info = matches.next().unwrap().clone();
+    assert!(matches.next().is_none());
+    let adapter = crate::adapters::identify(&info).unwrap();
+    let binding = Registry::default().bind(route(info.path().to_bytes()), adapter.profile(), None);
+    let (tx, rx) = mpsc::sync_channel(16);
+    let s = Session::start(api.clone(), info, adapter, binding, tx, None);
+    let (request, _rx) = Request::new(DeviceCommand::Dpi(dpi::Action::Inspect));
+    s.dispatch(request);
+    loop {
+        if let Event::Completed(source, _, outcome, _) =
+            rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        {
+            assert_eq!(source, binding);
+            let Response::Dpi(config) = outcome.reply.unwrap();
+            println!("DPI settings: {config:?}");
+            assert!(usize::from(config.active) < config.stages.len());
+            break;
+        }
+    }
+    s.join();
+}

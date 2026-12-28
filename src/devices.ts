@@ -33,6 +33,8 @@ export interface Reading {
 
 export interface Device {
   id: string;
+  generation: number;
+  commandsAvailable: boolean;
   model: string;
   name: string;
   kind: string;

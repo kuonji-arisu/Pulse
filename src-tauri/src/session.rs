@@ -1,6 +1,8 @@
 //! One reader per response channel. Replacements wait off the coordinator thread.
+mod reports;
 use crate::{
-    adapters::Mode,
+    adapters::{Adapter, Mode},
+    command::{CommandError, Guard, Request},
     core::{
         identity::Binding,
         state::{Connection, DeviceUpdate},
@@ -8,6 +10,7 @@ use crate::{
     monitor::Event,
 };
 use hidapi::{DeviceInfo, HidApi, HidDevice};
+pub use reports::Reports;
 use std::{
     sync::{
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
@@ -22,14 +25,46 @@ pub struct Session {
     pub started: std::time::Instant,
     pub path: std::ffi::CString,
     pub wake: SyncSender<()>,
+    commands: SyncSender<(Request, std::sync::Weak<()>)>,
+    lease: Arc<()>,
     pub worker: JoinHandle<()>,
 }
 
 impl Session {
+    pub fn dispatch(&self, request: Request) {
+        use std::sync::mpsc::TrySendError;
+        match self
+            .commands
+            .try_send((request, Arc::downgrade(&self.lease)))
+        {
+            Ok(()) => {}
+            Err(TrySendError::Full((r, _))) => {
+                let _ = r.reply.send(Err(CommandError::Busy));
+            }
+            Err(TrySendError::Disconnected((r, _))) => {
+                let _ = r.reply.send(Err(CommandError::Unavailable));
+            }
+        }
+    }
+
+    // Existing weak references stay invalid after this link becomes writable again.
+    pub fn revoke_commands(&mut self) {
+        if Arc::weak_count(&self.lease) > 0 {
+            self.lease = Arc::new(());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn join(self) {
+        drop(self.wake);
+        drop(self.commands);
+        self.worker.join().unwrap();
+    }
+
     pub fn start(
         api: Arc<HidApi>,
         info: DeviceInfo,
-        mode: Mode,
+        adapter: Adapter,
         binding: Binding,
         tx: SyncSender<Event>,
         previous: Option<JoinHandle<()>>,
@@ -37,6 +72,7 @@ impl Session {
         let started = std::time::Instant::now();
         let path = info.path().to_owned();
         let (wake, rx) = mpsc::sync_channel(1);
+        let (commands, requests) = mpsc::sync_channel::<(Request, std::sync::Weak<()>)>(1);
         let worker = thread::spawn(move || {
             if let Some(previous) = previous {
                 let _ = previous.join();
@@ -44,13 +80,41 @@ impl Session {
             if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
                 return;
             }
-            run(api, info, mode, binding, rx, tx)
+            // The response collections are independent of the blocking telemetry reader.
+            thread::scope(|scope| {
+                if let Some(execute) = adapter.execute {
+                    let (api, info, tx) = (api.clone(), info.clone(), tx.clone());
+                    scope.spawn(move || {
+                        for (request, lease) in requests {
+                            let guard = Guard {
+                                lease: lease.clone(),
+                                deadline: request.deadline,
+                                started: &request.started,
+                                caller: &request.reply,
+                            };
+                            let result = match guard.check() {
+                                Ok(()) => execute(&api, &info, request.command, &guard),
+                                Err(error) => error.into(),
+                            };
+                            if tx
+                                .send(Event::Completed(binding, lease, result, request.reply))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+                run(api, info, adapter.mode, binding, rx, tx)
+            })
         });
         Self {
             started,
             path,
             binding,
             wake,
+            commands,
+            lease: Arc::new(()),
             worker,
         }
     }
@@ -104,6 +168,13 @@ impl PollBackoff {
     }
 }
 
+pub fn timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 fn run(
     api: Arc<HidApi>,
     info: DeviceInfo,
@@ -114,10 +185,7 @@ fn run(
 ) {
     let mut backoff = PollBackoff::default();
     let send = |update| {
-        let time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let time = timestamp();
         tx.send(Event::Sample(binding, update, time)).is_ok()
     };
     loop {

@@ -1,5 +1,13 @@
 use super::{Adapter, Capability, DeviceInfo, DeviceUpdate, Mode, Patch};
-use crate::protocols::status07;
+use crate::{
+    command::{CommandError, DeviceCommand, Outcome, Response},
+    protocols::{nrf54, status07},
+    session::Reports,
+};
+const BATTERY: Capability = Capability::Battery {
+    read: true,
+    charging: crate::core::ChargingSupport::Supported,
+};
 pub(crate) const ADAPTER: Adapter = Adapter {
     // Keep the original identifier for existing device keys.
     model: "rapoo-v3-pro",
@@ -7,11 +15,9 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     kind: "mouse",
     manufacturer: "Rapoo",
     mode: Mode::Stream(parse),
+    execute: None,
     capabilities: &[
-        Capability::Battery {
-            read: true,
-            charging: crate::core::ChargingSupport::Supported,
-        },
+        BATTERY,
         Capability::Dpi {
             read: true,
             write: false,
@@ -23,7 +29,52 @@ pub(super) fn probe(d: &DeviceInfo) -> Option<Adapter> {
         && matches!(d.product_id(), 0x14a6 | 0x46a6)
         && d.usage_page() == 0xff00
         && d.usage() == 2)
-        .then_some(ADAPTER)
+        .then_some(if d.product_id() == 0x14a6 {
+            WIRELESS
+        } else {
+            ADAPTER
+        })
+}
+
+pub(crate) const WIRELESS: Adapter = Adapter {
+    execute: Some(|api, info, command, guard| {
+        if probe(info).is_none() || info.product_id() != 0x14a6 {
+            return CommandError::Unavailable.into();
+        }
+        let reports = match Reports::open(api, info, 14, 15) {
+            Ok(r) => r,
+            Err(e) => return e.into(),
+        };
+        match command {
+            DeviceCommand::Dpi(action) => match nrf54::execute(&reports, action, guard) {
+                Ok(readback) => observed(readback),
+                Err(error) => error.into(),
+            },
+        }
+    }),
+    capabilities: &[
+        BATTERY,
+        Capability::Dpi {
+            read: true,
+            write: true,
+        },
+    ],
+    ..ADAPTER
+};
+
+pub(crate) fn observed(readback: nrf54::Readback) -> Outcome {
+    let settings = readback.settings;
+    let value = settings.stages[usize::from(settings.active)];
+    Outcome {
+        observation: Some(DeviceUpdate {
+            dpi: Patch::Set(value),
+            ..Default::default()
+        }),
+        reply: match readback.error {
+            Some(error) => Err(error),
+            None => Ok(Response::Dpi(settings)),
+        },
+    }
 }
 
 fn parse(bytes: &[u8]) -> Option<DeviceUpdate> {
@@ -32,6 +83,7 @@ fn parse(bytes: &[u8]) -> Option<DeviceUpdate> {
         level: Patch::Set(status.level),
         charging: Patch::Set(status.charging),
         dpi: Patch::Set(status.dpi),
+        commands_available: Some(status.link == 0),
         link: Some(match status.link {
             0 => "2.4 GHz",
             1 => "蓝牙",

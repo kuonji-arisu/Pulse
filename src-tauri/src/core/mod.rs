@@ -38,8 +38,11 @@ pub struct Profile {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Device {
     pub id: DeviceId,
+    pub generation: u64,
+    pub commands_available: bool,
     #[serde(flatten)]
     pub profile: Profile,
     pub samples: Samples,
@@ -85,6 +88,8 @@ impl Registry {
             binding,
             device: Device {
                 id,
+                generation: binding.generation,
+                commands_available: false,
                 profile,
                 connection: Connection::Waiting,
                 samples: Samples::default(),
@@ -106,6 +111,7 @@ impl Registry {
             return false;
         }
         s.device.connection = status;
+        s.device.commands_available = false;
         true
     }
     // Use one coherent source per logical device. Prefer a reporting path, then the newest binding.
@@ -120,22 +126,52 @@ impl Registry {
                 )
             })
     }
+    pub fn command_target(
+        &self,
+        id: &DeviceId,
+        generation: u64,
+        command: &crate::command::DeviceCommand,
+    ) -> Option<Binding> {
+        let source = self.active(id)?;
+        (source.binding.generation == generation
+            && source.device.connection == Connection::Reporting
+            && source.device.commands_available
+            && command.supported_by(source.device.profile.capabilities))
+        .then_some(source.binding)
+    }
+    pub fn accepts_result(&self, binding: Binding) -> bool {
+        self.sources
+            .iter()
+            .find(|s| s.binding == binding)
+            .is_some_and(|s| {
+                s.device.commands_available
+                    && s.device.connection == Connection::Reporting
+                    && self
+                        .active(&s.device.id)
+                        .is_some_and(|a| a.binding == binding)
+            })
+    }
     pub fn commit(&mut self, binding: Binding, u: DeviceUpdate, time: u64) -> Option<Commit> {
         let source = self.sources.iter_mut().find(|s| s.binding == binding)?;
         let d = &mut source.device;
-        let old = (d.samples, d.connection, d.link);
+        let old = (d.samples, d.connection, d.link, d.commands_available);
         let changes = d.samples.apply(u, time);
         d.connection = Connection::Reporting;
+        if let Some(enabled) = u.commands_available {
+            d.commands_available = enabled;
+        }
         if let Some(link) = u.link {
             d.link = link;
         }
-        if old == (d.samples, d.connection, d.link) {
+        if old == (d.samples, d.connection, d.link, d.commands_available) {
             return None;
         }
         let event = Commit {
             id: d.id.clone(),
             changes,
-            connection_changed: old.1 != d.connection || old.2 != d.link,
+            connection_changed: old.1 != d.connection
+                || old.2 != d.link
+                || old.3 != d.commands_available,
             freshness_restored: d
                 .samples
                 .recovered_since(&old.0, d.profile.freshness_seconds),

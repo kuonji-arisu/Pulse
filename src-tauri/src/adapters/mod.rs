@@ -21,6 +21,7 @@ pub struct Adapter {
     pub kind: &'static str,
     pub manufacturer: &'static str,
     pub mode: Mode,
+    pub execute: Option<crate::command::Handler>,
     pub capabilities: &'static [Capability],
 }
 type Probe = fn(&DeviceInfo) -> Option<Adapter>;

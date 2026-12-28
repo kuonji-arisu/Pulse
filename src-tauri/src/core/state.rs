@@ -44,6 +44,7 @@ impl<T: Copy + PartialEq> Patch<T> {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct DeviceUpdate {
+    pub commands_available: Option<bool>,
     pub level: Patch<u8>,
     pub charging: Patch<bool>,
     pub dpi: Patch<u16>,

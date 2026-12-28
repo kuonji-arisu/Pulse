@@ -30,6 +30,7 @@ pub(crate) fn profile(pid: u16) -> Option<Adapter> {
         kind: "keyboard",
         manufacturer: "MCHOSE",
         mode,
+        execute: None,
         capabilities: &[Capability::Battery {
             read: true,
             charging: crate::core::ChargingSupport::Supported,

@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod adapters;
 mod alerts;
+mod command;
 mod core;
+mod dpi;
 mod hotplug;
 mod monitor;
 mod panel;
@@ -40,12 +42,12 @@ async fn refresh(state: tauri::State<'_, State>) -> Result<(), String> {
         .try_send(Event::Refresh(tx))
         .map_err(|err| match err {
             mpsc::TrySendError::Full(_) => "busy",
-            mpsc::TrySendError::Disconnected(_) => "unavailable",
+            mpsc::TrySendError::Disconnected(_) => "serviceUnavailable",
         })?;
     match tokio::time::timeout(std::time::Duration::from_secs(8), rx).await {
         Ok(Ok(true)) => Ok(()),
         Ok(Ok(false)) => Err("scan".into()),
-        Ok(Err(_)) => Err("unavailable".into()),
+        Ok(Err(_)) => Err("serviceUnavailable".into()),
         Err(_) => Err("timeout".into()),
     }
 }
@@ -119,6 +121,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             snapshot,
             refresh,
+            command::device_command,
             settings::preferences,
             panel::hide
         ])
