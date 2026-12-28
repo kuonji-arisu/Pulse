@@ -60,11 +60,16 @@ pub struct Commit {
     pub id: DeviceId,
     pub changes: Changes,
     connection_changed: bool,
+    freshness_restored: bool,
 }
 
 impl Commit {
     pub fn changed(&self) -> bool {
         self.connection_changed || self.changes != Changes::default()
+    }
+
+    pub fn requires_snapshot(&self) -> bool {
+        self.changed() || self.freshness_restored
     }
 }
 impl Registry {
@@ -131,6 +136,9 @@ impl Registry {
             id: d.id.clone(),
             changes,
             connection_changed: old.1 != d.connection || old.2 != d.link,
+            freshness_restored: d
+                .samples
+                .recovered_since(&old.0, d.profile.freshness_seconds),
         };
         (self.active(&event.id)?.binding == binding).then_some(event)
     }

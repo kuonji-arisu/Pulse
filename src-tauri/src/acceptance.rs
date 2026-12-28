@@ -516,7 +516,7 @@ fn last_equal_observation_has_a_fixed_flush_deadline() {
     let start = Instant::now();
     let mut submit = |t| {
         let event = r.commit(b, battery(44, false), 1000 + t).unwrap();
-        publisher.schedule(start + Duration::from_secs(t), event.changed())
+        publisher.schedule(start + Duration::from_secs(t), event.requires_snapshot())
     };
     assert_eq!(submit(0), None);
     let flush = start + Duration::from_secs(30);
@@ -524,6 +524,47 @@ fn last_equal_observation_has_a_fixed_flush_deadline() {
     assert_eq!(submit(29), Some(flush));
     assert_eq!(publisher.schedule(flush, false), None);
     assert_eq!(r.snapshot()[0].samples.level.unwrap().time, 1029);
+}
+
+#[test]
+fn stale_mouse_recovers_immediately_after_keyboard_push() {
+    use std::time::{Duration, Instant};
+    let mut publisher = crate::Publisher::default();
+    let mut r = Registry::default();
+    let mouse = r.bind(route(b"mouse"), MOUSE.profile(), None);
+    let keyboard = r.bind(route(b"keyboard"), keyboard(), None);
+    let start = Instant::now();
+    let mut submit = |binding, value, t| {
+        let event = r.commit(binding, level(value), 1029 + t).unwrap();
+        publisher.schedule(start + Duration::from_secs(t), event.requires_snapshot())
+    };
+    assert_eq!(submit(mouse, 44, 0), None);
+    assert_eq!(submit(keyboard, 81, 1), None);
+    assert_eq!(submit(keyboard, 80, 100), None);
+    assert_eq!(submit(mouse, 44, 101), None);
+    assert_eq!(
+        submit(mouse, 44, 102),
+        Some(start + Duration::from_secs(131))
+    );
+}
+
+#[test]
+fn freshness_is_independent_of_value_changes_and_omitted_fields() {
+    let mut r = Registry::default();
+    let mouse = r.bind(route(b"mouse"), MOUSE.profile(), None);
+    let ttl = MOUSE.profile().freshness_seconds;
+    r.commit(mouse, battery(44, false), 1);
+    assert!(!r
+        .commit(mouse, level(44), 1 + ttl)
+        .unwrap()
+        .requires_snapshot());
+    assert!(!r
+        .commit(mouse, level(44), 2 + ttl)
+        .unwrap()
+        .requires_snapshot());
+    let restored = r.commit(mouse, battery(44, false), 3 + ttl).unwrap();
+    assert!(!restored.changed());
+    assert!(restored.requires_snapshot());
 }
 
 #[test]

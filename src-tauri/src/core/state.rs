@@ -69,6 +69,16 @@ pub struct Changes {
 }
 
 impl Samples {
+    pub fn recovered_since(&self, old: &Self, ttl: u64) -> bool {
+        fn recovered<T>(old: &Option<Sample<T>>, new: &Option<Sample<T>>, ttl: u64) -> bool {
+            matches!((old, new), (Some(a), Some(b)) if a.time.abs_diff(b.time) > ttl)
+        }
+        recovered(&old.level, &self.level, ttl)
+            || recovered(&old.charging, &self.charging, ttl)
+            || recovered(&old.dpi, &self.dpi, ttl)
+            || recovered(&old.polling_rate, &self.polling_rate, ttl)
+    }
+
     pub fn apply(&mut self, u: DeviceUpdate, time: u64) -> Changes {
         Changes {
             level: u.level.apply(&mut self.level, time),

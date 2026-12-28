@@ -80,7 +80,7 @@ impl Publisher {
             .map(|d| d.id.clone())
             .collect();
         let mut cache = state.snapshot.lock().unwrap();
-        let changed = commit.as_ref().is_none_or(core::Commit::changed)
+        let immediate = commit.as_ref().is_none_or(core::Commit::requires_snapshot)
             || cache.failed_alerts != failed_alerts
             || cache.discovery != discovery;
         let next = Arc::new(Snapshot {
@@ -91,7 +91,7 @@ impl Publisher {
         });
         *cache = next.clone();
         drop(cache);
-        if let Some(at) = self.schedule(std::time::Instant::now(), changed) {
+        if let Some(at) = self.schedule(std::time::Instant::now(), immediate) {
             return Some(retry.map_or(at, |t| t.min(at)));
         }
         if a.get_webview_window("main")
