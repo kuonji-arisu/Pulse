@@ -1,0 +1,37 @@
+[data-theme] {
+  color-scheme: light;
+  --blue: light-dark(#146fdf, #85baff);
+  --muted: light-dark(#646c76, #b9c1ca);
+  --line: light-dark(#23395416, #ffffff19);
+  --card: light-dark(#ffffffce, #33383ed9);
+  --wash: light-dark(#182e480a, #ffffff0d);
+  --ink: light-dark(#20242a, #f2f4f6);
+  --surface: light-dark(#eaf2fc9c, #171c22e8);
+  --primary: #126cd5;
+  --primary-hover: #005fd5;
+  --radius: 11px;
+
+  --gutter: 12px;
+  --gap: 10px;
+  --control-radius: 5px;
+  --caption: 13px;
+  --heading: 15px;
+  --duration: 150ms;
+  --shadow: 0 0 0 0.7px light-dark(#253a5217, #ffffff16), 0 1px 3px #1e385509;
+  --hover: light-dark(#1e304010, #ffffff14);
+  --pressed: light-dark(#1e47751b, #ffffff23);
+  --battery: light-dark(#2680f6, #79aff3);
+  --track: light-dark(#dceafd, #485563);
+}
+[data-theme="dark"] {
+  color-scheme: dark;
+}
+[data-theme="auto"] {
+  color-scheme: light dark;
+}
+@media (prefers-reduced-transparency: reduce) {
+  [data-theme] {
+    --surface: light-dark(#ebf3ff, #151e2b);
+    --card: light-dark(white, #33383e);
+  }
+}

@@ -1,0 +1,49 @@
+# Pulse
+
+Pulse 是一个 Windows 11 托盘小工具。点一下托盘图标，就能在同一个面板里看到鼠标和键盘还剩多少电，无需安装各家的管理软件。
+
+<img src="docs/assets/runtime.png" width="330" alt="Pulse 面板，显示雷柏 V3 Pro 的电量和 DPI，以及迈从 G87 V2 的电量">
+
+关掉面板后，Pulse 会留在托盘里继续监测。默认在电量降到 15% 时提醒一次，阈值可以在设置里改。要彻底退出，右键单击托盘图标，选择「退出 Pulse」。
+
+## 支持的设备
+
+| 型号 | 已验证的连接方式 | 可查看 |
+| --- | --- | --- |
+| 雷柏 V3 Pro | 2.4 GHz 接收器 | 电量、充电状态、当前 DPI |
+| 迈从 G87 V2 | 2.4 GHz 接收器、USB 有线 | 电量、充电状态 |
+
+目前只读取设备状态，不会改动鼠标或键盘的设置。
+
+**鼠标一直显示「等待上报」？** 试着移动一下鼠标。V3 Pro 会主动上报数据，点「刷新设备」也要等它发来下一条读数。G87 V2 则由 Pulse 定时查询，点刷新可以提前查一次。
+
+## 从源码构建
+
+需要 Node.js 22.12+、pnpm、Rust stable（MSVC）、Visual Studio C++ 生成工具和 Windows SDK。运行 Pulse 需要 WebView2。
+
+在项目根目录打开 PowerShell，执行以下命令。
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm tauri build --no-bundle
+.\src-tauri\target\release\pulse.exe
+```
+
+开发时运行 `pnpm tauri dev`。如果托盘里已有 Pulse，请先退出。
+
+<details>
+<summary>连接实物设备运行测试</summary>
+
+接入上表中的设备，退出正在运行的 Pulse，再执行以下命令。测试 V3 Pro 时，请在 15 秒内移动鼠标。
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --release hardware -- --ignored --nocapture
+```
+
+</details>
+
+[开发指南](ARCHITECTURE.md) · [设备架构决策](docs/ADR-001.md) · [性能测试](docs/performance.md)
+
+## 致谢
+
+设备适配参考了 [Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) 中的[雷柏状态报文说明](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/blob/main/docs/rapoo.md)和[迈从键盘查询实现](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/blob/main/src/drivers/mchose_keyboard.cpp)。

@@ -1,0 +1,93 @@
+pub(crate) mod g87_v2;
+pub(crate) mod v3_pro;
+use crate::core::{
+    state::{DeviceUpdate, Patch},
+    Capability, Profile,
+};
+use hidapi::DeviceInfo;
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Stream(fn(&[u8]) -> Option<DeviceUpdate>),
+    Poll {
+        seconds: u64,
+        request: fn() -> [u8; 65],
+        parse: fn(&[u8]) -> Option<DeviceUpdate>,
+    },
+}
+#[derive(Clone, Copy)]
+pub struct Adapter {
+    pub model: &'static str,
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub manufacturer: &'static str,
+    pub mode: Mode,
+    pub capabilities: &'static [Capability],
+}
+type Probe = fn(&DeviceInfo) -> Option<Adapter>;
+const PROBES: &[Probe] = &[v3_pro::probe, g87_v2::probe];
+
+pub fn identify(info: &DeviceInfo) -> Option<Adapter> {
+    PROBES.iter().find_map(|probe| probe(info))
+}
+
+impl Adapter {
+    pub fn profile(self) -> Profile {
+        Profile {
+            capabilities: self.capabilities,
+            model: self.model,
+            name: self.name,
+            kind: self.kind,
+            manufacturer: self.manufacturer,
+            poll_seconds: match self.mode {
+                Mode::Stream(_) => None,
+                Mode::Poll { seconds, .. } => Some(seconds),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn hardware() {
+        let api = hidapi::HidApi::new().unwrap();
+        let mut found = 0;
+        for info in api.device_list() {
+            let Some(adapter) = identify(info) else {
+                continue;
+            };
+            let dev = info.open_device(&api).unwrap();
+            let value = match adapter.mode {
+                Mode::Poll { request, parse, .. } => crate::session::query(&dev, &request(), parse),
+                Mode::Stream(parse) => {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    let mut b = [0; 256];
+                    let mut ignored = 0;
+                    loop {
+                        let ms = deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_millis() as i32;
+                        assert!(
+                            ms > 0,
+                            "{} timed out after {ignored} unrelated reports",
+                            adapter.name
+                        );
+                        let n = dev.read_timeout(&mut b, ms).unwrap();
+                        if n > 0 {
+                            if let Some(update) = parse(&b[..n]) {
+                                break Some(update);
+                            }
+                            ignored += 1;
+                        }
+                    }
+                }
+            };
+            println!("{} {:?}", adapter.name, value);
+            assert!(value.is_some());
+            found += 1;
+        }
+        assert!(found > 0);
+    }
+}

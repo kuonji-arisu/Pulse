@@ -1,0 +1,110 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  font:
+    14px "Segoe UI Variable Text",
+    "Segoe UI Variable",
+    "Microsoft YaHei UI",
+    sans-serif;
+  user-select: none;
+  overflow: hidden;
+}
+.lucide {
+  width: 20px;
+  height: 20px;
+  stroke-width: 1.65;
+  flex: none;
+}
+button,
+input {
+  font: inherit;
+  cursor: default;
+  color: inherit;
+}
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--button-bg, transparent);
+  border: 0;
+  border-radius: var(--control-radius);
+  padding: 0 9px;
+  gap: 8px;
+  height: 32px;
+  transition:
+    background-color var(--duration),
+    color var(--duration),
+    box-shadow var(--duration);
+}
+button:disabled {
+  cursor: default;
+}
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+button:enabled:hover {
+  background: var(--button-hover, var(--hover));
+}
+button:enabled:active {
+  background: var(--button-active, var(--pressed));
+}
+button svg {
+  transition:
+    transform 0.2s ease,
+    color var(--duration);
+}
+button:active svg {
+  opacity: 0.7;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--gap);
+}
+.notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  background: var(--wash);
+  border-radius: var(--control-radius);
+  margin-bottom: var(--gutter);
+}
+.notice button {
+  color: var(--blue);
+  flex: none;
+}
+.surface {
+  border-radius: var(--radius);
+  background: var(--card);
+  box-shadow: var(--shadow);
+}
+.heading {
+  font-size: var(--heading);
+  font-weight: 600;
+  margin: 0;
+}
+.caption {
+  font-size: var(--caption);
+  color: var(--muted);
+  line-height: 1.5;
+}
+.scroll {
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

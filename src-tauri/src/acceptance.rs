@@ -1,0 +1,507 @@
+//! ADR 001. Synthetic routes never open hardware. Report fixtures are from the original parser tests.
+use crate::{
+    adapters::{g87_v2, v3_pro::ADAPTER as MOUSE, Mode},
+    alerts::Alerts,
+    core::{
+        identity::{EndpointId, Route},
+        state::{
+            Change, Changes, Connection, DeviceUpdate,
+            Patch::{Clear, Set},
+            Sample, Samples,
+        },
+        Capability, Profile, Registry,
+    },
+    settings::Preferences,
+};
+use std::collections::HashMap;
+
+fn route(path: &[u8]) -> Route {
+    Route {
+        endpoint: EndpointId::from_path(path),
+        address: None,
+    }
+}
+fn level(n: u8) -> DeviceUpdate {
+    DeviceUpdate {
+        level: Set(n),
+        ..Default::default()
+    }
+}
+fn battery(n: u8, c: bool) -> DeviceUpdate {
+    DeviceUpdate {
+        charging: Set(c),
+        ..level(n)
+    }
+}
+fn dpi(n: u16) -> DeviceUpdate {
+    DeviceUpdate {
+        dpi: Set(n),
+        ..Default::default()
+    }
+}
+fn keyboard() -> Profile {
+    g87_v2::profile(0x3033).unwrap().profile()
+}
+
+#[test]
+fn t01_independent_timestamps() {
+    let mut s = Samples::default();
+    assert_eq!(s.apply(level(42), 1).level, Change::First);
+    s.apply(dpi(800), 2);
+    s.apply(
+        DeviceUpdate {
+            polling_rate: Set(4000),
+            ..Default::default()
+        },
+        3,
+    );
+    assert_eq!(s.level, Some(Sample { value: 42, time: 1 }));
+    assert_eq!(
+        s.dpi,
+        Some(Sample {
+            value: 800,
+            time: 2
+        })
+    );
+    assert_eq!(
+        s.polling_rate,
+        Some(Sample {
+            value: 4000,
+            time: 3
+        })
+    );
+}
+#[test]
+fn t02_omission_preserves_charging() {
+    let mut s = Samples::default();
+    s.apply(battery(42, true), 1);
+    s.apply(level(41), 2);
+    assert_eq!(
+        s.charging,
+        Some(Sample {
+            value: true,
+            time: 1
+        })
+    );
+}
+#[test]
+fn t03_explicit_invalidation() {
+    let mut s = Samples::default();
+    s.apply(
+        DeviceUpdate {
+            dpi: Set(800),
+            ..battery(42, true)
+        },
+        1,
+    );
+    let before = s;
+    let changes = s.apply(
+        DeviceUpdate {
+            charging: Clear,
+            ..Default::default()
+        },
+        2,
+    );
+    assert_eq!(
+        changes,
+        Changes {
+            charging: Change::Invalidated,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        s,
+        Samples {
+            charging: None,
+            ..before
+        }
+    );
+}
+#[test]
+fn t04_heartbeat_is_not_a_change() {
+    let mut r = Registry::default();
+    let b = r.bind(route(b"a"), keyboard(), None);
+    r.commit(b, level(80), 1).unwrap();
+    let repeat = r.commit(b, level(80), 2).unwrap();
+    assert!(!repeat.publish);
+    assert_eq!(repeat.changes, Changes::default());
+    assert_eq!(r.snapshot()[0].samples.level.unwrap().time, 2);
+    assert!(r.commit(b, level(80), 31).unwrap().publish);
+}
+#[test]
+fn t05_atomic_alerts() {
+    let mut r = Registry::default();
+    let b = r.bind(route(b"a"), keyboard(), None);
+    let mut alerts = Alerts::default();
+    let prefs = Preferences {
+        threshold: 20,
+        enabled: true,
+    };
+    let mut submit = |u, t| {
+        r.commit(b, u, t).unwrap();
+        delivered(&mut alerts, &r, prefs, t)
+    };
+    assert_eq!(submit(battery(21, false), 1), None);
+    assert_eq!(submit(battery(19, true), 2), None);
+    assert_eq!(
+        submit(
+            DeviceUpdate {
+                charging: Clear,
+                ..level(17)
+            },
+            3
+        ),
+        None
+    );
+    assert_eq!(submit(battery(17, false), 4), Some(17));
+    assert_eq!(submit(battery(15, false), 5), None);
+    assert_eq!(submit(battery(22, false), 6), None);
+    assert_eq!(submit(battery(0, false), 7), Some(0));
+}
+#[test]
+fn t06_late_data_error_and_disconnect() {
+    let mut r = Registry::default();
+    let old = r.bind(route(b"one"), keyboard(), None);
+    let new = r.bind(route(b"one"), keyboard(), None);
+    r.commit(new, level(60), 1).unwrap();
+    assert!(r.commit(old, level(20), 2).is_none());
+    assert!(!r.status(old, Connection::Timeout));
+    assert!(!r.remove(old));
+    let d = &r.snapshot()[0];
+    assert_eq!(d.connection, Connection::Reporting);
+    assert_eq!(d.samples.level.unwrap().value, 60);
+    assert!(r.status(new, Connection::Timeout));
+    assert_eq!(r.snapshot()[0].samples, d.samples);
+}
+#[test]
+fn t07_distinct_devices_without_evidence() {
+    let mut r = Registry::default();
+    r.bind(route(b"a"), keyboard(), None);
+    r.bind(route(b"b"), keyboard(), None);
+    let devices = r.snapshot();
+    let mut prefs = HashMap::new();
+    prefs.insert(devices[0].id.clone(), 15);
+    prefs.insert(devices[1].id.clone(), 20);
+    assert_eq!(prefs.len(), 2);
+}
+#[test]
+fn t08_verified_switch_keeps_preference_key_and_reselects_profile() {
+    let mut r = Registry::default();
+    let key = Some("test:peripheral-1");
+    let old = r.bind(route(b"wireless"), MOUSE.profile(), key);
+    r.commit(old, level(60), 1).unwrap();
+    let prefs = HashMap::from([(r.snapshot()[0].id.clone(), ("桌面鼠标", 20))]);
+    let wired = Profile {
+        capabilities: &[Capability::Battery {
+            read: true,
+            charging: crate::core::ChargingSupport::Supported,
+        }],
+        ..MOUSE.profile()
+    };
+    let new = r.bind(route(b"wired"), wired, key);
+    assert_eq!(r.snapshot().len(), 1);
+    assert_eq!(r.snapshot()[0].profile.capabilities.len(), 2);
+    r.commit(new, level(61), 2).unwrap();
+    assert!(r.remove(old));
+    let d = &r.snapshot()[0];
+    assert_eq!(prefs[&d.id], ("桌面鼠标", 20));
+    assert_eq!(d.profile.capabilities, wired.capabilities);
+}
+#[test]
+fn t09_rebind_only_one_slot() {
+    let mut r = Registry::default();
+    let first = Route {
+        address: Some(1),
+        ..route(b"shared")
+    };
+    let second = Route {
+        address: Some(2),
+        ..first
+    };
+    let a = r.bind(first, MOUSE.profile(), None);
+    let b = r.bind(second, keyboard(), None);
+    r.commit(a, dpi(800), 1).unwrap();
+    r.commit(b, level(42), 2).unwrap();
+    let old_id = r.snapshot()[0].id.clone();
+    let c = r.bind(first, MOUSE.profile(), None);
+    assert!(r.commit(a, dpi(400), 3).is_none());
+    assert!(!r.remove(a));
+    r.commit(b, level(41), 4).unwrap();
+    r.commit(c, dpi(1600), 5).unwrap();
+    let d = r.snapshot();
+    assert_ne!(d[0].id, old_id);
+    assert_eq!(d[0].samples.dpi.unwrap().value, 1600);
+    assert_eq!(d[1].samples.level.unwrap().value, 41);
+    assert!(d[1].samples.dpi.is_none());
+}
+#[test]
+fn t10_capability_before_first_sample() {
+    let mut r = Registry::default();
+    r.bind(route(b"a"), MOUSE.profile(), None);
+    let d = &r.snapshot()[0];
+    assert!(d.profile.capabilities.contains(&Capability::Dpi {
+        read: true,
+        write: false
+    }));
+    assert_eq!(d.connection, Connection::Waiting);
+    assert!(d.samples.dpi.is_none());
+}
+#[test]
+fn t11_dpi_never_refreshes_battery() {
+    let mut r = Registry::default();
+    let b = r.bind(route(b"a"), MOUSE.profile(), None);
+    r.commit(b, level(42), 1).unwrap();
+    for time in 2..=120 {
+        r.commit(b, dpi(800), time).unwrap();
+    }
+    let s = r.snapshot()[0].samples;
+    assert_eq!(s.level.unwrap().time, 1);
+    assert_eq!(s.dpi.unwrap().time, 120);
+}
+#[test]
+fn t12_protocol_replay() {
+    let mut r = Registry::default();
+    let mouse = r.bind(route(b"a"), MOUSE.profile(), None);
+    let Mode::Stream(parse) = MOUSE.mode else {
+        panic!()
+    };
+    let report = [
+        7, 64, 1, 32, 3, 32, 3, 1, 48, 0, 6, 130, 0, 166, 70, 16, 0, 5, 192,
+    ];
+    r.commit(mouse, parse(&report).unwrap(), 1).unwrap();
+    let d = &r.snapshot()[0];
+    assert_eq!(d.link, "2.4 GHz");
+    assert_eq!(d.samples.level.unwrap().value, 48);
+    assert_eq!(d.samples.dpi.unwrap().value, 800);
+    assert!(!d.samples.charging.unwrap().value);
+    assert_eq!(
+        delivered(&mut Alerts::default(), &r, Preferences::default(), 1),
+        None
+    );
+    for (pid, interval, link) in [(0x2015, 30, "USB"), (0x3033, 180, "2.4 GHz")] {
+        let adapter = g87_v2::profile(pid).unwrap();
+        let Mode::Poll {
+            seconds,
+            request,
+            parse,
+        } = adapter.mode
+        else {
+            panic!()
+        };
+        assert_eq!(seconds, interval);
+        assert_eq!(&request()[..6], &[0, 85, 5, 0, 56, 56]);
+        let mut reply = [0; 64];
+        reply[..5].copy_from_slice(&[170, 5, 0, 28, 56]);
+        reply[40] = 228;
+        let b = r.bind(route(b"b"), adapter.profile(), None);
+        r.commit(b, parse(&reply).unwrap(), 2).unwrap();
+        let wire = serde_json::to_value(&r.snapshot()[1]).unwrap();
+        assert_eq!(wire["link"], link);
+        assert_eq!(wire["pollSeconds"], interval);
+        assert_eq!(wire["samples"]["level"]["value"], 100);
+        assert_eq!(wire["samples"]["charging"]["value"], true);
+        assert_eq!(wire["capabilities"][0]["kind"], "battery");
+        assert!(wire["samples"]["dpi"].is_null());
+    }
+    assert_eq!(
+        serde_json::to_string(&Preferences::default()).unwrap(),
+        r#"{"enabled":true,"threshold":15}"#
+    );
+}
+
+#[test]
+fn disabled_and_unknown_are_not_low_battery_events() {
+    let mut r = Registry::default();
+    let b = r.bind(route(b"test"), keyboard(), None);
+    let mut alerts = Alerts::default();
+    for (t, update, enabled, expected) in [
+        (1, level(10), true, None),
+        (2, battery(9, false), false, None),
+        (3, battery(8, false), true, Some(8)),
+        (4, battery(7, false), true, None),
+    ] {
+        r.commit(b, update, t).unwrap();
+        assert_eq!(
+            delivered(
+                &mut alerts,
+                &r,
+                Preferences {
+                    enabled,
+                    threshold: 15
+                },
+                t
+            ),
+            expected
+        );
+    }
+}
+
+fn delivered(alerts: &mut Alerts, r: &Registry, prefs: Preferences, time: u64) -> Option<u8> {
+    let mut sent = None;
+    alerts.evaluate(
+        &r.snapshot(),
+        prefs,
+        time,
+        std::time::Instant::now(),
+        |_, level| {
+            sent = Some(level);
+            true
+        },
+    );
+    sent
+}
+
+#[test]
+fn same_charging_value_restores_eligibility() {
+    let mut r = Registry::default();
+    let b = r.bind(route(b"a"), MOUSE.profile(), None);
+    let mut alerts = Alerts::default();
+    let mut submit = |u, t| {
+        r.commit(b, u, t).unwrap();
+        delivered(&mut alerts, &r, Preferences::default(), t)
+    };
+    assert_eq!(submit(battery(21, false), 1), None);
+    assert_eq!(submit(level(15), 100), None);
+    assert_eq!(
+        submit(
+            DeviceUpdate {
+                charging: Set(false),
+                ..Default::default()
+            },
+            101
+        ),
+        Some(15)
+    );
+    assert_eq!(submit(level(15), 102), None);
+}
+
+#[test]
+fn only_explicitly_unsupported_charging_allows_missing_data() {
+    use crate::core::ChargingSupport::*;
+    for (capabilities, expected) in [
+        (
+            &[Capability::Battery {
+                read: true,
+                charging: Unknown,
+            }],
+            None,
+        ),
+        (
+            &[Capability::Battery {
+                read: true,
+                charging: Supported,
+            }],
+            None,
+        ),
+        (
+            &[Capability::Battery {
+                read: true,
+                charging: Unsupported,
+            }],
+            Some(10),
+        ),
+    ] {
+        let mut r = Registry::default();
+        let b = r.bind(
+            route(b"a"),
+            Profile {
+                capabilities,
+                ..keyboard()
+            },
+            None,
+        );
+        r.commit(b, level(10), 1).unwrap();
+        assert_eq!(
+            delivered(&mut Alerts::default(), &r, Preferences::default(), 1),
+            expected
+        );
+    }
+}
+
+#[test]
+fn frequent_reports_respect_retry_deadlines_and_budget() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    for succeed in [true, false] {
+        let mut r = Registry::default();
+        let b = r.bind(route(b"b"), keyboard(), None);
+        let mut alerts = Alerts::default();
+        let mut calls = Vec::new();
+        for t in 0..500 {
+            r.commit(b, battery(10, false), t).unwrap();
+            let next = alerts.evaluate(
+                &r.snapshot(),
+                Preferences::default(),
+                t,
+                start + Duration::from_secs(t),
+                |_, _| {
+                    calls.push(t);
+                    succeed && t >= 30
+                },
+            );
+            if t < 30 {
+                assert_eq!(next, Some(start + Duration::from_secs(30)))
+            }
+        }
+        assert_eq!(
+            calls,
+            if succeed {
+                vec![0, 30]
+            } else {
+                vec![0, 30, 90, 210]
+            }
+        );
+    }
+}
+
+#[test]
+fn retry_rechecks_current_snapshot_without_new_reports() {
+    use std::time::{Duration, Instant};
+    for case in [
+        "charging",
+        "stale",
+        "disabled",
+        "removed",
+        "recovered",
+        "unchanged",
+    ] {
+        let mut r = Registry::default();
+        let b = r.bind(route(b"a"), MOUSE.profile(), None);
+        r.commit(b, battery(12, false), 1).unwrap();
+        let mut alerts = Alerts::default();
+        let mut prefs = Preferences::default();
+        let now = Instant::now();
+        let next = alerts
+            .evaluate(&r.snapshot(), prefs, 1, now, |_, _| false)
+            .unwrap();
+        let id = r.snapshot()[0].id.clone();
+        assert!(alerts.failed(&id));
+        assert_eq!(next, now + Duration::from_secs(30));
+        match case {
+            "charging" => {
+                r.commit(b, battery(12, true), 30);
+            }
+            "disabled" => prefs.enabled = false,
+            "removed" => {
+                r.remove(b);
+            }
+            "recovered" => {
+                r.commit(b, battery(90, false), 30);
+            }
+            _ => {}
+        }
+        let mut called = false;
+        let time = if case == "stale" { 100 } else { 31 };
+        assert_eq!(
+            alerts.evaluate(&r.snapshot(), prefs, time, next, |_, _| {
+                called = true;
+                true
+            }),
+            None
+        );
+        assert_eq!(called, case == "unchanged");
+        if matches!(case, "removed" | "recovered" | "unchanged") {
+            assert!(!alerts.failed(&id));
+        }
+    }
+}

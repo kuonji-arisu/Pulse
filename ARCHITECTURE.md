@@ -1,0 +1,145 @@
+# Pulse architecture
+
+Pulse is a Windows tray utility for peripheral status, notifications, and a few frequent adjustments. A device that only reports battery level is a complete integration. A model that needs a dedicated editor can add one without teaching every adapter about that editor.
+
+This guide describes the current implementation and the decisions that should survive a refactor. [ADR 001](docs/ADR-001.md) records the original decision and acceptance cases. [AGENTS.md](AGENTS.md) lists the contributor rules.
+
+## Ownership
+
+Rust owns device state for the lifetime of the tray process. Vue owns presentation for the lifetime of a disposable panel. The coordinator is the sole writer of the device registry.
+
+| Boundary | Owns | Entry points |
+| --- | --- | --- |
+| Discovery | HID enumeration, hotplug, worker replacement | [monitor.rs](src-tauri/src/monitor.rs), [hotplug.rs](src-tauri/src/hotplug.rs) |
+| Session | Handles, serialized requests, reads, timeouts, retries and shutdown | [session.rs](src-tauri/src/session.rs) |
+| Protocol | Request bytes, decoding and report validation | [protocols](src-tauri/src/protocols/) |
+| Adapter | Interface matching, sampling policy, supported operations and translation into device updates | [adapters](src-tauri/src/adapters/) |
+| Device core | Logical identity, source selection, field samples and atomic commits | [core](src-tauri/src/core/) |
+| Application | Alert policy, preferences, snapshot cache and tray lifecycle | [alerts.rs](src-tauri/src/alerts.rs), [settings.rs](src-tauri/src/settings.rs), [main.rs](src-tauri/src/main.rs), [panel.rs](src-tauri/src/panel.rs) |
+| Presentation | IPC bindings, shared view state, navigation and interaction | [bridge.ts](src/bridge.ts), [store.ts](src/store.ts), [devices.ts](src/devices.ts), [pages](src/pages/) |
+
+A mouse status report illustrates the boundary. One session reads the packet once. The protocol validates it. The adapter interprets the fields and produces one update containing battery level, charging state, DPI and link. The registry checks the binding and commits the update. Alerts and the panel consume the same committed result. Adding a DPI indicator costs no extra device query.
+
+## Identity and concurrency
+
+Identity answers two different questions. Which peripheral owns a preference? Which reader may consume a response?
+
+| Term | Meaning |
+| --- | --- |
+| DeviceId | Logical key for a peripheral, its state and notification history |
+| EndpointId | Current communication endpoint, derived from the HID path |
+| Route | Endpoint plus optional protocol address |
+| Binding | Route plus a generation assigned when the route is bound |
+| Session | Exclusive owner of a communication resource shared by requests or devices |
+
+### Identity policy
+
+Only a verified peripheral identifier can associate multiple paths automatically. A receiver serial identifies the receiver. A slot can be reassigned. Matching model names or battery values provide no identity guarantee.
+
+Both current adapters retain the previous model and path-hash key for direct interfaces. Changing ports or switching between wired and wireless connections can produce a new key. An unverified addressed peripheral gets a temporary key scoped to its binding. Never persist that key as proof of identity. Migrate preferences only after establishing an unambiguous mapping and preserve the old lookup path during migration.
+
+For a verified device with multiple paths, the registry keeps samples separate per source. It selects a reporting source first, breaking ties by newest binding. The whole profile and all samples come from that source. Losing one path leaves any other path available. More complex per-field arbitration requires evidence from a real integration.
+
+### Session policy
+
+Group work by the resource that must serialize I/O. A receiver with a shared response channel needs one reader that dispatches replies by protocol address. A logical device can also have multiple paths. Capabilities never open handles or start polling loops.
+
+Each binding gets a new generation. Validate it before accepting data, errors or detachments. Rebinding one address leaves sibling addresses intact. A replacement worker waits for the previous reader on the same endpoint to exit before opening it. This wait runs outside the coordinator. Retries inside the same worker keep the existing binding.
+
+Today each physical integration uses a single-address HID session. The registry supports simulated shared routes. A real multi-device receiver still needs protocol-specific addressing and reply dispatch.
+
+## Capabilities and state
+
+Keep four questions independent.
+
+| Question | Source of truth |
+| --- | --- |
+| What can the hardware do? | Verified model and protocol evidence. Unknown support stays unknown. |
+| What has Pulse implemented? | The adapter's typed capability declarations for this connection |
+| What is available now? | Active binding and session status |
+| What did we last observe? | Independent timestamped samples |
+
+Rust enums and TypeScript discriminated unions describe shared capabilities. Device category controls presentation. Manufacturer is display metadata. Reevaluate capabilities when a binding, configuration or adaptation changes. Ordinary telemetry reuses the profile.
+
+The current capabilities are battery and DPI. The mouse declares DPI read access before its first report and has no write operation. Polling rate exists in the sample model for replay coverage. Neither adapter advertises a polling-rate control.
+
+### Atomic updates
+
+Each field stores an optional sample with a value and a Unix timestamp in seconds. Validate the binding, apply every field in one report, then publish the resulting changes and snapshot together.
+
+| Patch | Sample after commit | Value event |
+| --- | --- | --- |
+| Omitted | Previous value and timestamp | None |
+| Set, first observation | New sample | First |
+| Set, same value | Same value with refreshed timestamp | None |
+| Set, different value | New sample | Changed |
+| Clear | No sample | Invalidated if a sample existed |
+
+A timeout or malformed report cannot invalidate a valid sample. Zero percent is a measured value. Missing charging information stays unknown. A DPI-only packet cannot refresh battery age.
+
+Freshness is derived on demand. The current expiry window is 90 seconds for passive reports and the polling interval plus 30 seconds for queried devices. Each field uses its own timestamp. Expiry preserves history and never wakes hardware.
+
+### Notifications
+
+Evaluate the committed snapshot after observations and at retry deadlines. An unchanged value can restore freshness without producing a change event. Require a reporting source, a fresh level at or below the threshold and enabled notifications. For charging support, unknown defers the alert, unsupported permits a level-only alert, and supported requires a fresh explicit false sample.
+
+The coordinator serializes synchronous sends. Mark delivery only after Windows accepts the request. After failure, retry at most three times with delays of 30, 60 and 120 seconds. Use monotonic deadlines independent of the report rate and check current eligibility on every attempt. Exhaustion silences the rest of that low-battery episode. No retry performs hardware I/O.
+
+Deduplicate by DeviceId. Rearm after recovery above the threshold or removal of the last path. Global preferences live in notifications.json under the application configuration directory. The current defaults are enabled and 15%. Per-device preference lookup is simulated in the identity tests. There is no per-device preferences UI or migration in this release.
+
+Missing preferences use the defaults. Unreadable or invalid preferences suspend alerts and leave the file untouched. The settings page can retry the read. Failed saves preserve the last accepted value.
+
+## Runtime and IPC
+
+Discovery registers HID notifications before enumeration. It coalesces scans over 350 ms and preserves removal events across rapid reconnects. The fallback scan runs every 120 seconds, or every 10 seconds if registration fails. A bounded channel carries events to one coordinator.
+
+| Integration | Normal acquisition | Manual refresh |
+| --- | --- | --- |
+| Rapoo mouse | Passive status reports | Rescan and wait for a report |
+| G87 V2 over USB | One GLW query every 30 seconds | Wake the polling worker |
+| G87 V2 over 2.4 GHz | One GLW query every 180 seconds | Wake the polling worker |
+
+Manual refresh acknowledges enumeration and scheduling. It does not promise a new reading. The panel reads the Rust cache through the snapshot command. The snapshot command and devices event share a payload with devices (including profiles), discovery status and the IDs of devices with unsuccessful alert delivery. Starting, ready with no devices, and failed discovery are distinct. A failed scan keeps the previous list and retries after five seconds. A successful scan clears the warning even when the device list is unchanged. The readings event carries current samples and connection state for the list without resending capabilities. Vue checks the ordered IDs before merging. A mismatch triggers a cache reload. Repeated equal reports refresh the cache and may publish a timestamp heartbeat after 30 seconds.
+
+The panel receives no telemetry pushes while hidden. After 30 seconds hidden, the application destroys the WebView. Reopening restores the view from the cache. Keep monitoring, notification decisions and hardware scheduling independent of this lifecycle. Keep the fixed panel size across routes and scroll long lists inside the panel.
+
+## Extending Pulse
+
+| Change | Where it belongs |
+| --- | --- |
+| Another model using an existing protocol | Add or extend an adapter and register its probe. Reuse the codec after validating real reports. |
+| New report format | Add a protocol codec with valid and malformed fixtures. Let the adapter map decoded fields to patches. |
+| New notification using existing samples | Add an application rule and preference. Reuse committed changes. |
+| Model-specific behavior or editor | Keep its types and behavior local to the integration. Compose a dedicated Vue component when needed. |
+| Shared capability | Define its semantics, operations, constraints, freshness and test cases. Update Rust and TypeScript together. |
+
+Probe matching is first-match. Check VID, PID, usage page, usage and any necessary product evidence. Exclude ordinary input and firmware-update interfaces. Keep the UI independent of protocol selection. Rust describes business constraints and Vue chooses controls, layout and navigation.
+
+### Deferred decisions
+
+Introduce commands with the first verified hardware write. Validate the logical target, current binding, supported operation and parameters at execution time. Route the request through the owning session. Publish the observed result after protocol acknowledgement or readback. A successful send alone cannot confirm a setting.
+
+Keep direct HID access in the session until a second transport demonstrates a shared contract. Dynamic plugins, universal settings schemas and generated pages remain deferred. Reuse a common abstraction once actual integrations establish what they share.
+
+## Verification
+
+Run the checks relevant to the change from the repository root.
+
+```sh
+pnpm test
+pnpm exec prettier --check src tests
+pnpm build
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --release --all-targets --no-deps -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml --release
+```
+
+| Coverage | Evidence |
+| --- | --- |
+| T01–T05 | Independent fields, invalidation, repeat samples and atomic alert decisions |
+| T06–T10 | Late bindings, distinct identities, verified path changes, shared addresses and read-only support |
+| T11–T12 | Independent freshness, report replay, query counts and compatibility with card values |
+
+See [Rust acceptance tests](src-tauri/src/acceptance.rs), [session tests](src-tauri/src/session.rs) and [frontend tests](tests/devices.test.mjs). T07–T09 use simulated bindings and preference maps.
+
+For a physical regression, run the separate [hardware check](README.md) with the affected devices connected. Record model, link, observed readings and query cadence. Compare initial load, manual refresh, disconnect, reconnect and reopening after WebView destruction. Check that route changes preserve the lower-right anchor without a white scrollbar corner. For resource measurements, include WebView descendants and report private memory separately from working set.
