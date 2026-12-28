@@ -16,7 +16,7 @@ impl Default for Preferences {
 }
 impl Preferences {
     fn valid(&self) -> bool {
-        (1..=100).contains(&self.threshold)
+        (1..=99).contains(&self.threshold)
     }
 }
 
@@ -36,6 +36,13 @@ impl Settings {
         match fs::read(path) {
             Ok(bytes) => serde_json::from_slice::<Preferences>(&bytes)
                 .ok()
+                .map(|mut p| {
+                    // Earlier versions allowed a threshold that could never rearm.
+                    if p.threshold == 100 {
+                        p.threshold = 99;
+                    }
+                    p
+                })
                 .filter(Preferences::valid),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Preferences::default()),
             Err(_) => None,
@@ -73,14 +80,26 @@ impl Settings {
     }
 }
 #[tauri::command]
-pub fn preferences(
-    state: tauri::State<Settings>,
+pub async fn preferences(
+    state: tauri::State<'_, Settings>,
+    monitor: tauri::State<'_, crate::State>,
     next: Option<Preferences>,
 ) -> Result<Preferences, String> {
+    let previous = state.get();
     if let Some(prefs) = next {
         state.save(prefs)?;
     }
-    state.read_or_retry()
+    let current = state.read_or_retry()?;
+    if previous != current {
+        let tx = monitor.tx.clone();
+        // Never block the window thread on a full coordinator queue.
+        tauri::async_runtime::spawn_blocking(move || {
+            if tx.send(crate::monitor::Event::PreferencesChanged).is_err() {
+                eprintln!("Monitor unavailable after preference change");
+            }
+        });
+    }
+    Ok(current)
 }
 #[test]
 fn persists_only_valid_preferences() {
@@ -92,7 +111,7 @@ fn persists_only_valid_preferences() {
     };
     settings.save(Preferences::default()).unwrap();
     settings.save(prefs).unwrap();
-    for threshold in [0, 101] {
+    for threshold in [0, 100, 101] {
         assert!(settings.save(Preferences { threshold, ..prefs }).is_err());
     }
     assert_eq!(settings.get(), prefs);
@@ -110,5 +129,22 @@ fn unreadable_preferences_never_enable_alerts_and_can_recover() {
     assert_eq!(fs::read(&path).unwrap(), b"invalid");
     fs::write(&path, serde_json::to_vec(&Preferences::default()).unwrap()).unwrap();
     assert_eq!(settings.read_or_retry().unwrap(), Preferences::default());
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn legacy_max_threshold_is_read_as_99_without_overwriting_the_file() {
+    let path = std::env::temp_dir().join(format!("pulse-legacy-{}.json", std::process::id()));
+    let raw = br#"{"threshold":100,"enabled":false}"#;
+    fs::write(&path, raw).unwrap();
+    let settings = Settings::load(path.clone());
+    assert_eq!(
+        settings.get(),
+        Preferences {
+            enabled: false,
+            threshold: 99
+        }
+    );
+    assert_eq!(fs::read(&path).unwrap(), raw);
     fs::remove_file(path).unwrap();
 }

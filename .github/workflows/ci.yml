@@ -1,0 +1,33 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.31.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec prettier --check src tests
+      - run: pnpm test
+      - run: pnpm build
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup default stable
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --release --all-targets --no-deps -- -D warnings
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release
+      - name: Type-check Vue and build the Release executable
+        run: pnpm tauri build --no-bundle

@@ -6,7 +6,12 @@ import { createSSRApp } from "vue";
 import { renderToString } from "vue/server-renderer";
 
 let server, store, home, details;
-const snapshot = { devices: [], discovery: "ready", failedAlerts: [] };
+const snapshot = {
+  version: 1,
+  devices: [],
+  discovery: "ready",
+  failedAlerts: [],
+};
 const device = {
   id: "a",
   model: "demo",
@@ -15,6 +20,7 @@ const device = {
   manufacturer: "Demo",
   capabilities: [{ kind: "battery", read: true, charging: "supported" }],
   pollSeconds: null,
+  freshnessSeconds: 90,
   connection: "reporting",
   link: "2.4 GHz",
   samples: {
@@ -152,8 +158,42 @@ test("a late snapshot cannot replace a newer event", async () => {
       finish = resolve;
     });
   const waiting = store.load();
-  store.apply({ ...snapshot, devices: [device] });
+  store.apply({ ...snapshot, version: 2, devices: [device] });
   finish(snapshot);
   await waiting;
   assert.equal(store.statuses[0].device.id, "a");
+});
+
+test("reopening accepts the freshest complete state regardless of arrival order", async () => {
+  const failed = {
+    version: 3,
+    discovery: "failed",
+    failedAlerts: ["a"],
+    devices: [device],
+  };
+  store.apply(failed);
+  let finish;
+  globalThis.testInvoke = () =>
+    new Promise((resolve) => {
+      finish = resolve;
+    });
+  const pending = store.load();
+  const recovered = { ...snapshot, version: 4, devices: [device] };
+  store.apply({
+    ...recovered,
+    version: 5,
+    devices: [
+      {
+        ...device,
+        samples: { ...device.samples, level: { value: 9, time: 2 } },
+      },
+    ],
+  });
+  finish(recovered);
+  await pending;
+  store.apply(failed);
+  assert.equal(store.statuses[0].reading.level, 9);
+  assert.equal(store.discovery, "ready");
+  assert.deepEqual(store.failedAlerts, []);
+  assert.doesNotMatch(await home(), /提醒发送失败|检测设备失败/);
 });

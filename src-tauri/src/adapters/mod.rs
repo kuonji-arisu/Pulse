@@ -1,5 +1,5 @@
 pub(crate) mod g87_v2;
-pub(crate) mod v3_pro;
+pub(crate) mod vt3s_pro_v2;
 use crate::core::{
     state::{DeviceUpdate, Patch},
     Capability, Profile,
@@ -24,7 +24,7 @@ pub struct Adapter {
     pub capabilities: &'static [Capability],
 }
 type Probe = fn(&DeviceInfo) -> Option<Adapter>;
-const PROBES: &[Probe] = &[v3_pro::probe, g87_v2::probe];
+const PROBES: &[Probe] = &[vt3s_pro_v2::probe, g87_v2::probe];
 
 pub fn identify(info: &DeviceInfo) -> Option<Adapter> {
     PROBES.iter().find_map(|probe| probe(info))
@@ -32,16 +32,18 @@ pub fn identify(info: &DeviceInfo) -> Option<Adapter> {
 
 impl Adapter {
     pub fn profile(self) -> Profile {
+        let poll_seconds = match self.mode {
+            Mode::Stream(_) => None,
+            Mode::Poll { seconds, .. } => Some(seconds),
+        };
         Profile {
             capabilities: self.capabilities,
             model: self.model,
             name: self.name,
             kind: self.kind,
             manufacturer: self.manufacturer,
-            poll_seconds: match self.mode {
-                Mode::Stream(_) => None,
-                Mode::Poll { seconds, .. } => Some(seconds),
-            },
+            poll_seconds,
+            freshness_seconds: poll_seconds.map_or(90, |s| s + 30),
         }
     }
 }

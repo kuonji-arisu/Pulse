@@ -1,6 +1,6 @@
 //! ADR 001. Synthetic routes never open hardware. Report fixtures are from the original parser tests.
 use crate::{
-    adapters::{g87_v2, v3_pro::ADAPTER as MOUSE, Mode},
+    adapters::{g87_v2, vt3s_pro_v2::ADAPTER as MOUSE, Mode},
     alerts::Alerts,
     core::{
         identity::{EndpointId, Route},
@@ -123,10 +123,10 @@ fn t04_heartbeat_is_not_a_change() {
     let b = r.bind(route(b"a"), keyboard(), None);
     r.commit(b, level(80), 1).unwrap();
     let repeat = r.commit(b, level(80), 2).unwrap();
-    assert!(!repeat.publish);
+    assert!(!repeat.changed());
     assert_eq!(repeat.changes, Changes::default());
     assert_eq!(r.snapshot()[0].samples.level.unwrap().time, 2);
-    assert!(r.commit(b, level(80), 31).unwrap().publish);
+    assert!(!r.commit(b, level(80), 31).unwrap().changed());
 }
 #[test]
 fn t05_atomic_alerts() {
@@ -298,6 +298,7 @@ fn t12_protocol_replay() {
         let wire = serde_json::to_value(&r.snapshot()[1]).unwrap();
         assert_eq!(wire["link"], link);
         assert_eq!(wire["pollSeconds"], interval);
+        assert_eq!(wire["freshnessSeconds"], interval + 30);
         assert_eq!(wire["samples"]["level"]["value"], 100);
         assert_eq!(wire["samples"]["charging"]["value"], true);
         assert_eq!(wire["capabilities"][0]["kind"], "battery");
@@ -504,4 +505,42 @@ fn retry_rechecks_current_snapshot_without_new_reports() {
             assert!(!alerts.failed(&id));
         }
     }
+}
+
+#[test]
+fn last_equal_observation_has_a_fixed_flush_deadline() {
+    use std::time::{Duration, Instant};
+    let mut publisher = crate::Publisher::default();
+    let mut r = Registry::default();
+    let b = r.bind(route(b"mouse"), MOUSE.profile(), None);
+    let start = Instant::now();
+    let mut submit = |t| {
+        let event = r.commit(b, battery(44, false), 1000 + t).unwrap();
+        publisher.schedule(start + Duration::from_secs(t), event.changed())
+    };
+    assert_eq!(submit(0), None);
+    let flush = start + Duration::from_secs(30);
+    assert_eq!(submit(1), Some(flush));
+    assert_eq!(submit(29), Some(flush));
+    assert_eq!(publisher.schedule(flush, false), None);
+    assert_eq!(r.snapshot()[0].samples.level.unwrap().time, 1029);
+}
+
+#[test]
+fn threshold_change_reuses_samples_and_rearms_at_full_charge() {
+    let mut r = Registry::default();
+    let b = r.bind(route(b"keyboard"), keyboard(), None);
+    let mut a = Alerts::default();
+    r.commit(b, battery(18, false), 1);
+    assert_eq!(delivered(&mut a, &r, Preferences::default(), 1), None);
+    let mut p = Preferences {
+        enabled: true,
+        threshold: 20,
+    };
+    assert_eq!(delivered(&mut a, &r, p, 2), Some(18));
+    p.threshold = 99;
+    r.commit(b, battery(100, true), 3);
+    assert_eq!(delivered(&mut a, &r, p, 3), None);
+    r.commit(b, battery(99, false), 4);
+    assert_eq!(delivered(&mut a, &r, p, 4), Some(99));
 }

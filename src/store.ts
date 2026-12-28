@@ -1,13 +1,7 @@
 import { computed, ref, shallowRef } from "vue";
 import { defineStore } from "pinia";
 import { useStorage, useIntervalFn, useTimeoutFn } from "@vueuse/core";
-import {
-  mergeReadings,
-  type LiveState,
-  latestUpdate,
-  present,
-  type PanelSnapshot,
-} from "./devices";
+import { latestUpdate, present, type PanelSnapshot } from "./devices";
 import * as bridge from "./bridge";
 export const usePanelStore = defineStore("panel", () => {
   const panelError = ref("");
@@ -44,6 +38,7 @@ export const usePanelStore = defineStore("panel", () => {
     });
   const refreshing = ref(false);
   const snapshot = shallowRef<PanelSnapshot>({
+    version: -1,
     devices: [],
     discovery: "starting",
     failedAlerts: [],
@@ -62,26 +57,22 @@ export const usePanelStore = defineStore("panel", () => {
     devices.value.map((d) => present(d, now.value)),
   );
   const updated = computed(() => latestUpdate(devices.value, now.value));
-  let revision = 0;
+  let loadRequest = 0;
   function apply(next: PanelSnapshot) {
-    revision++;
+    if (next.version < snapshot.value.version) return;
+    loadRequest++;
     clock.value = Date.now();
     snapshot.value = next;
     loadError.value = false;
   }
-  function readings(next: LiveState[]) {
-    const merged = mergeReadings(devices.value, next);
-    if (merged) apply({ ...snapshot.value, devices: merged });
-    else void load();
-  }
   async function load() {
     resume();
-    const before = ++revision;
+    const before = ++loadRequest;
     try {
       const next = await bridge.snapshot();
-      if (revision === before) apply(next);
+      apply(next);
     } catch (e) {
-      if (revision === before) loadError.value = true;
+      if (loadRequest === before) loadError.value = true;
       console.error(e);
     }
   }
@@ -141,7 +132,7 @@ export const usePanelStore = defineStore("panel", () => {
     statuses,
     updated,
     apply,
-    readings,
+
     load,
     refresh,
     togglePin,

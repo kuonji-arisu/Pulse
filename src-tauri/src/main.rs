@@ -15,16 +15,10 @@ use std::sync::{
     Arc, Mutex,
 };
 use tauri::{Emitter, Manager};
-#[derive(serde::Serialize, Clone)]
-struct LiveState<'a> {
-    id: &'a core::identity::DeviceId,
-    samples: &'a core::state::Samples,
-    connection: core::state::Connection,
-    link: &'static str,
-}
 #[derive(Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
+    version: u64,
     devices: Vec<Device>,
     discovery: Discovery,
     failed_alerts: Vec<core::identity::DeviceId>,
@@ -55,64 +49,60 @@ async fn refresh(state: tauri::State<'_, State>) -> Result<(), String> {
         Err(_) => Err("timeout".into()),
     }
 }
-fn publish(
-    a: &tauri::AppHandle,
-    alerts: &mut alerts::Alerts,
-    devices: Vec<Device>,
-    commit: Option<core::Commit>,
-    discovery: Discovery,
-) -> Option<std::time::Instant> {
-    let state = a.state::<State>();
-    let prefs = a.state::<settings::Settings>();
-    let retry = alerts.update(&devices, prefs.get());
-    let failed_alerts = devices
-        .iter()
-        .filter(|d| alerts.failed(&d.id))
-        .map(|d| d.id.clone())
-        .collect();
-    let next = Arc::new(Snapshot {
-        devices,
-        discovery,
-        failed_alerts,
-    });
-    let mut cache = state.snapshot.lock().unwrap();
-    let full = commit.is_none()
-        || cache.failed_alerts != next.failed_alerts
-        || cache.discovery != discovery
-        || cache.devices.len() != next.devices.len()
-        || cache
-            .devices
-            .iter()
-            .zip(&next.devices)
-            .any(|(a, b)| a.id != b.id || a.profile != b.profile);
-    *cache = next.clone();
-    if !full && !commit.is_some_and(|event| event.publish) {
-        return retry;
-    }
-    drop(cache);
-    if a.get_webview_window("main")
-        .is_some_and(|w| w.is_visible().unwrap_or(false))
-    {
-        let result = if full {
-            a.emit("devices", next.as_ref())
-        } else {
-            let readings: Vec<_> = next
-                .devices
-                .iter()
-                .map(|d| LiveState {
-                    id: &d.id,
-                    samples: &d.samples,
-                    connection: d.connection,
-                    link: d.link,
-                })
-                .collect();
-            a.emit("readings", &readings)
-        };
-        if let Err(error) = result {
-            eprintln!("Panel update failed: {error}");
+#[derive(Default)]
+struct Publisher {
+    alerts: alerts::Alerts,
+    next_heartbeat: Option<std::time::Instant>,
+}
+impl Publisher {
+    fn schedule(&mut self, now: std::time::Instant, changed: bool) -> Option<std::time::Instant> {
+        if !changed {
+            if let Some(at) = self.next_heartbeat.filter(|at| *at > now) {
+                return Some(at);
+            }
         }
+        self.next_heartbeat = Some(now + std::time::Duration::from_secs(30));
+        None
     }
-    retry
+    fn publish(
+        &mut self,
+        a: &tauri::AppHandle,
+        devices: Vec<Device>,
+        commit: Option<core::Commit>,
+        discovery: Discovery,
+    ) -> Option<std::time::Instant> {
+        let state = a.state::<State>();
+        let prefs = a.state::<settings::Settings>();
+        let retry = self.alerts.update(&devices, prefs.get());
+        let failed_alerts = devices
+            .iter()
+            .filter(|d| self.alerts.failed(&d.id))
+            .map(|d| d.id.clone())
+            .collect();
+        let mut cache = state.snapshot.lock().unwrap();
+        let changed = commit.as_ref().is_none_or(core::Commit::changed)
+            || cache.failed_alerts != failed_alerts
+            || cache.discovery != discovery;
+        let next = Arc::new(Snapshot {
+            version: cache.version + 1,
+            devices,
+            discovery,
+            failed_alerts,
+        });
+        *cache = next.clone();
+        drop(cache);
+        if let Some(at) = self.schedule(std::time::Instant::now(), changed) {
+            return Some(retry.map_or(at, |t| t.min(at)));
+        }
+        if a.get_webview_window("main")
+            .is_some_and(|w| w.is_visible().unwrap_or(false))
+        {
+            if let Err(error) = a.emit("devices", next.as_ref()) {
+                eprintln!("Panel update failed: {error}");
+            }
+        }
+        retry
+    }
 }
 
 fn main() {
@@ -144,9 +134,9 @@ fn main() {
             panel::setup(app)?;
             let a = app.handle().clone();
             std::thread::spawn(move || {
-                let mut alerts = alerts::Alerts::default();
+                let mut publisher = Publisher::default();
                 monitor::run(tx, rx, |devices, commit, discovery| {
-                    publish(&a, &mut alerts, devices, commit, discovery)
+                    publisher.publish(&a, devices, commit, discovery)
                 })
             });
             Ok(())

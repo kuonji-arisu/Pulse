@@ -90,6 +90,20 @@ fn exchange(
     None
 }
 
+#[derive(Default)]
+struct PollBackoff(usize);
+impl PollBackoff {
+    fn delay(&mut self, seconds: u64, success: bool) -> u64 {
+        if success {
+            self.0 = 0;
+            return seconds;
+        }
+        let delay = [10, 30, 60, 120, 180][self.0];
+        self.0 = (self.0 + 1).min(4);
+        delay.min(seconds)
+    }
+}
+
 fn run(
     api: Arc<HidApi>,
     info: DeviceInfo,
@@ -98,6 +112,7 @@ fn run(
     rx: Receiver<()>,
     tx: SyncSender<Event>,
 ) {
+    let mut backoff = PollBackoff::default();
     let send = |update| {
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -132,9 +147,9 @@ fn run(
                         if !send(u) {
                             return;
                         }
-                        (seconds, None)
+                        (backoff.delay(seconds, true), None)
                     } else {
-                        (10, Some(Connection::Timeout))
+                        (backoff.delay(seconds, false), Some(Connection::Timeout))
                     }
                 }
             },
@@ -179,4 +194,15 @@ fn t12_single_query_ignores_unrelated_reply() {
     .unwrap();
     assert_eq!((writes, reads), (1, 2));
     assert_eq!(update.level, crate::core::state::Patch::Set(100));
+}
+
+#[test]
+fn poll_backoff_is_bounded_and_resets_on_success() {
+    let mut retry = PollBackoff::default();
+    assert_eq!(
+        [(); 6].map(|_| retry.delay(180, false)),
+        [10, 30, 60, 120, 180, 180]
+    );
+    assert_eq!(retry.delay(180, true), 180);
+    assert_eq!([(); 4].map(|_| retry.delay(30, false)), [10, 30, 30, 30]);
 }

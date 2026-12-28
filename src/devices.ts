@@ -39,9 +39,11 @@ export interface Device {
   manufacturer: string;
   capabilities: Capability[];
   pollSeconds: number | null;
+  freshnessSeconds: number;
 }
 export type Snapshot = Array<Device & LiveState>;
 export interface PanelSnapshot {
+  version: number;
   devices: Snapshot;
   discovery: "starting" | "ready" | "failed";
   failedAlerts: string[];
@@ -101,9 +103,9 @@ export function present(
   { samples, link, connection, ...device }: Snapshot[number],
   now: number,
 ): DeviceStatus {
-  const expires = device.pollSeconds === null ? 90 : device.pollSeconds + 30;
+  const expires = device.freshnessSeconds;
   const expired = (sample: Sample<unknown> | null) =>
-    sample !== null && now - sample.time > expires;
+    sample !== null && Math.abs(Math.floor(now) - sample.time) > expires;
   const battery = device.capabilities.find((c) => c.kind === "battery");
   const hasDpi = device.capabilities.some((c) => c.kind === "dpi" && c.read);
   const reading: Reading = {
@@ -142,16 +144,4 @@ export function present(
     dpiStale: hasDpi && expired(samples.dpi),
     reporting: connection === "reporting",
   };
-}
-
-export function mergeReadings(
-  current: Snapshot,
-  live: LiveState[],
-): Snapshot | undefined {
-  if (
-    current.length !== live.length ||
-    live.some((item, i) => item.id !== current[i].id)
-  )
-    return;
-  return current.map((row, i) => ({ ...row, ...live[i] }));
 }

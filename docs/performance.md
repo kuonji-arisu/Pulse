@@ -17,7 +17,7 @@ Use the median and nearest-rank P95. With fewer than 20 samples P95 is the maxim
 
 ## First baseline
 
-Windows 11 build 26300, Ryzen 7 9700X, Rapoo V3 Pro and MCHOSE G87 V2 receivers. An existing Pulse instance remained running separately. All memory observations cover the benchmark process and its WebView2 descendants. Working sets can include shared pages. Samples are point measurements.
+Windows 11 build 26300, Ryzen 7 9700X, Rapoo VT3S Pro V2 and MCHOSE G87 V2 receivers. An existing Pulse instance remained running separately. All memory observations cover the benchmark process and its WebView2 descendants. Working sets can include shared pages. Samples are point measurements.
 
 | Scenario | Samples | Median ms | P95 ms |
 | --- | ---: | ---: | ---: |
@@ -27,8 +27,22 @@ Windows 11 build 26300, Ryzen 7 9700X, Rapoo V3 Pro and MCHOSE G87 V2 receivers.
 
 Private memory rose from 204.41 MiB with the panel open to 229.12 MiB after 100 warm cycles. The main process held 353 handles at each 25-cycle checkpoint. After hiding, three checks found zero WebView processes, 5.92–6.13 MiB private memory and 31.21–31.32 MiB working set. A 30-second idle sample registered 0 CPU seconds at the available resolution.
 
-For a longer sample, hide the normal Release build, wait 35 seconds and run `./scripts/measure-idle.ps1 -Seconds 240`. A 30-second window misses some 180-second keyboard polling cycles. Further checks include sustained warm cycling, a 24-hour soak, idle without devices, sleep and rapid reconnects.
+For a longer sample, hide the normal Release build, wait 35 seconds and run `./scripts/measure-idle.ps1 -Seconds 600`. A 30-second window misses some 180-second keyboard polling cycles. Further checks include sustained warm cycling, a 24-hour soak, idle without devices, sleep and rapid reconnects.
 
 ## Confirmation after cleanup
 
 The final Release candidate repeated 100 warm cycles at 45.1 ms median and 58.4 ms P95. Five full starts measured 500.2 ms median and 667.0 ms P95. One rebuild took 293.8 ms. Private memory rose from 204.50 to 229.12 MiB while open and returned to 5.93 MiB with zero WebView descendants. The working set was 31.21 MiB after hiding. CPU time again showed no increase over 30 seconds. Both runs showed growth while the same WebView stayed alive. The tests do not establish whether this growth plateaus.
+
+## Versioned snapshot regression
+
+A separate Release run with the two receivers attached measured 1,000 warm opens. The median was 42.5 ms and P95 was 63.8 ms. The single cold and rebuild observations were 694.2 and 287.7 ms respectively.
+
+| Checkpoint | Private MiB | Working set MiB | Main process handles |
+| --- | ---: | ---: | ---: |
+| Initial panel | 203.99 | 370.76 | 352 |
+| 100 opens | 227.97 | 412.01 | 353 |
+| 500 opens | 215.63 | 442.35 | 354 |
+| 1,000 opens | 226.14 | 453.21 | 358 |
+| Hidden for 34 seconds | 6.32 | 31.66 | 333 |
+
+Private memory fell several times while the panel was still open. The working set continued to rise across the checkpoints. After eviction there were zero WebView descendants. The next 30 seconds consumed 0.015625 process CPU seconds. This sample is too short to characterize a full wireless polling cycle.

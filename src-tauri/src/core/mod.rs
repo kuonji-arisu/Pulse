@@ -34,6 +34,7 @@ pub struct Profile {
     pub kind: &'static str,
     pub capabilities: &'static [Capability],
     pub poll_seconds: Option<u64>,
+    pub freshness_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,7 +50,6 @@ pub struct Device {
 struct Source {
     binding: Binding,
     device: Device,
-    last_sent: u64,
 }
 #[derive(Default)]
 pub struct Registry {
@@ -59,9 +59,14 @@ pub struct Registry {
 pub struct Commit {
     pub id: DeviceId,
     pub changes: Changes,
-    pub publish: bool,
+    connection_changed: bool,
 }
 
+impl Commit {
+    pub fn changed(&self) -> bool {
+        self.connection_changed || self.changes != Changes::default()
+    }
+}
 impl Registry {
     pub fn bind(&mut self, route: Route, profile: Profile, verified: Option<&str>) -> Binding {
         self.generation += 1;
@@ -80,7 +85,6 @@ impl Registry {
                 samples: Samples::default(),
                 link: "",
             },
-            last_sent: 0,
         });
         binding
     }
@@ -123,17 +127,11 @@ impl Registry {
         if old == (d.samples, d.connection, d.link) {
             return None;
         }
-        let mut event = Commit {
+        let event = Commit {
             id: d.id.clone(),
             changes,
-            publish: old.1 != d.connection
-                || old.2 != d.link
-                || time.abs_diff(source.last_sent) >= 30,
+            connection_changed: old.1 != d.connection || old.2 != d.link,
         };
-        event.publish |= event.changes != Changes::default();
-        if event.publish {
-            source.last_sent = time;
-        }
         (self.active(&event.id)?.binding == binding).then_some(event)
     }
     pub fn snapshot(&self) -> Vec<Device> {

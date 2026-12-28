@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { age, latestUpdate, present, mergeReadings } from "../src/devices.ts";
+import { age, latestUpdate, present } from "../src/devices.ts";
 const report = {
   id: "mouse-1",
   model: "demo",
@@ -8,6 +8,7 @@ const report = {
   kind: "mouse",
   manufacturer: "Demo",
   pollSeconds: null,
+  freshnessSeconds: 90,
   connection: "reporting",
   link: "USB",
   capabilities: [
@@ -33,9 +34,18 @@ test("missing telemetry is distinct from an empty battery", () => {
 test("freshness follows sampling mode rather than list position", () => {
   assert.equal(present(report, 1090).stale, false);
   assert.equal(present(report, 1091).stale, true);
-  assert.equal(present({ ...report, pollSeconds: 30 }, 1061).stale, true);
-  assert.equal(present({ ...report, pollSeconds: 180 }, 1091).stale, false);
-  assert.equal(present({ ...report, pollSeconds: 180 }, 1211).stale, true);
+  assert.equal(
+    present({ ...report, pollSeconds: 30, freshnessSeconds: 60 }, 1061).stale,
+    true,
+  );
+  assert.equal(
+    present({ ...report, pollSeconds: 180, freshnessSeconds: 210 }, 1091).stale,
+    false,
+  );
+  assert.equal(
+    present({ ...report, pollSeconds: 180, freshnessSeconds: 210 }, 1211).stale,
+    true,
+  );
   assert.equal(age(1000, 1060), "1 分钟前");
 });
 test("reordered duplicate models and read-only devices retain identity", () => {
@@ -100,10 +110,10 @@ test("charging support and DPI visibility follow the active profile", () => {
     assert.equal(card.reading.dpi, null);
   }
 });
-test("live snapshots reuse metadata only for the matching topology", () => {
-  const { capabilities, ...live } = report;
-  assert.equal(mergeReadings([report], [live])[0].capabilities, capabilities);
-  assert.equal(mergeReadings([report], [{ ...live, id: "other" }]), undefined);
+test("freshness comes from the active profile with second precision", () => {
+  const custom = { ...report, freshnessSeconds: 17 };
+  assert.equal(present(custom, 1017.9).stale, false);
+  assert.equal(present(custom, 1018).stale, true);
 });
 
 test("T12 maps wire samples to the original card values", () => {
@@ -130,6 +140,7 @@ test("T12 maps wire samples to the original card values", () => {
     ...report,
     kind: "keyboard",
     pollSeconds: 30,
+    freshnessSeconds: 60,
     samples: {
       ...report.samples,
       level: { value: 100, time: 1000 },

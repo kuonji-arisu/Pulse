@@ -2,13 +2,7 @@
 import { computed, onUnmounted, ref } from "vue";
 import { useEventListener, useTimeoutFn } from "@vueuse/core";
 import { useRoute, useRouter } from "vue-router";
-import {
-  onOpened,
-  onDevices,
-  onReadings,
-  hidePanel,
-  describeError,
-} from "./bridge";
+import { onOpened, onDevices, hidePanel, describeError } from "./bridge";
 import { usePanelStore } from "./store";
 import TitleBar from "./components/TitleBar.vue";
 
@@ -44,7 +38,7 @@ function reload() {
 }
 const subscriptions = [
   onDevices(store.apply),
-  onReadings(store.readings),
+
   onOpened(() => {
     home();
     void store.load();

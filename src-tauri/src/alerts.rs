@@ -54,7 +54,7 @@ impl Alerts {
             .retain(|id, _| devices.iter().any(|d| d.id == *id));
         let mut next: Option<Instant> = None;
         for d in devices {
-            let ttl = d.profile.poll_seconds.map_or(90, |s| s + 30);
+            let ttl = d.profile.freshness_seconds;
             let fresh = |t: u64| time.abs_diff(t) <= ttl;
             let Some(level) = d.samples.level.filter(|s| fresh(s.time)) else {
                 continue;

@@ -77,15 +77,15 @@ Each field stores an optional sample with a value and a Unix timestamp in second
 
 A timeout or malformed report cannot invalidate a valid sample. Zero percent is a measured value. Missing charging information stays unknown. A DPI-only packet cannot refresh battery age.
 
-Freshness is derived on demand. The current expiry window is 90 seconds for passive reports and the polling interval plus 30 seconds for queried devices. Each field uses its own timestamp. Expiry preserves history and never wakes hardware.
+Rust sets `freshnessSeconds` on the active profile. Vue and the notification service use this window with whole Unix seconds. The current expiry window is 90 seconds for passive reports and the polling interval plus 30 seconds for queried devices. Each field uses its own timestamp. Expiry preserves history and never wakes hardware.
 
 ### Notifications
 
-Evaluate the committed snapshot after observations and at retry deadlines. An unchanged value can restore freshness without producing a change event. Require a reporting source, a fresh level at or below the threshold and enabled notifications. For charging support, unknown defers the alert, unsupported permits a level-only alert, and supported requires a fresh explicit false sample.
+Evaluate the committed snapshot after observations, preference changes and at retry deadlines. An unchanged value can restore freshness without producing a change event. Require a reporting source, a fresh level at or below the threshold and enabled notifications. For charging support, unknown defers the alert, unsupported permits a level-only alert, and supported requires a fresh explicit false sample.
 
 The coordinator serializes synchronous sends. Mark delivery only after Windows accepts the request. After failure, retry at most three times with delays of 30, 60 and 120 seconds. Use monotonic deadlines independent of the report rate and check current eligibility on every attempt. Exhaustion silences the rest of that low-battery episode. No retry performs hardware I/O.
 
-Deduplicate by DeviceId. Rearm after recovery above the threshold or removal of the last path. Global preferences live in notifications.json under the application configuration directory. The current defaults are enabled and 15%. Per-device preference lookup is simulated in the identity tests. There is no per-device preferences UI or migration in this release.
+Deduplicate by DeviceId. Rearm after recovery above the threshold or removal of the last path. Global preferences live in notifications.json under the application configuration directory. The current defaults are enabled and 15%. The threshold range is 1–99%. Read a legacy 100% as 99% in memory so a full charge can rearm alerts. Saving preferences schedules evaluation on the coordinator without querying devices. Per-device preference lookup is simulated in the identity tests. There is no per-device preferences UI or migration in this release.
 
 Missing preferences use the defaults. Unreadable or invalid preferences suspend alerts and leave the file untouched. The settings page can retry the read. Failed saves preserve the last accepted value.
 
@@ -95,11 +95,13 @@ Discovery registers HID notifications before enumeration. It coalesces scans ove
 
 | Integration | Normal acquisition | Manual refresh |
 | --- | --- | --- |
-| Rapoo mouse | Passive status reports | Rescan and wait for a report |
+| [Rapoo VT3S Pro V2](docs/vt3s-pro-v2.md) | Passive status reports | Rescan and wait for a report |
 | G87 V2 over USB | One GLW query every 30 seconds | Wake the polling worker |
 | G87 V2 over 2.4 GHz | One GLW query every 180 seconds | Wake the polling worker |
 
-Manual refresh acknowledges enumeration and scheduling. It does not promise a new reading. The panel reads the Rust cache through the snapshot command. The snapshot command and devices event share a payload with devices (including profiles), discovery status and the IDs of devices with unsuccessful alert delivery. Starting, ready with no devices, and failed discovery are distinct. A failed scan keeps the previous list and retries after five seconds. A successful scan clears the warning even when the device list is unchanged. The readings event carries current samples and connection state for the list without resending capabilities. Vue checks the ordered IDs before merging. A mismatch triggers a cache reload. Repeated equal reports refresh the cache and may publish a timestamp heartbeat after 30 seconds.
+Manual refresh acknowledges enumeration and scheduling. It does not promise a new reading. The panel reads the Rust cache through the snapshot command. The snapshot command and devices event share a payload with devices (including profiles), discovery status and the IDs of devices with unsuccessful alert delivery. Starting, ready with no devices, and failed discovery are distinct. A failed scan keeps the previous list and retries after five seconds. A successful scan clears the warning even when the device list is unchanged. Each cache replacement receives an increasing version within the process. Vue rejects older snapshots regardless of whether they arrive by event or command. A change publishes immediately. Equal observations update the cache and schedule a single trailing publication at the end of the 30-second window. The coordinator waits for the earliest scan, notification retry or publication deadline.
+
+After unanswered queries, retry after 10, 30, 60, 120 and then 180 seconds, capped at the normal interval. Success resets the backoff. A manual refresh can interrupt the wait.
 
 The panel receives no telemetry pushes while hidden. After 30 seconds hidden, the application destroys the WebView. Reopening restores the view from the cache. Keep monitoring, notification decisions and hardware scheduling independent of this lifecycle. Keep the fixed panel size across routes and scroll long lists inside the panel.
 

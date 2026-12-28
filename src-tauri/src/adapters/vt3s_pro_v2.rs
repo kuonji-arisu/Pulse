@@ -1,8 +1,9 @@
 use super::{Adapter, Capability, DeviceInfo, DeviceUpdate, Mode, Patch};
 use crate::protocols::status07;
 pub(crate) const ADAPTER: Adapter = Adapter {
+    // Keep the original identifier for existing device keys.
     model: "rapoo-v3-pro",
-    name: "Rapoo V3 Pro",
+    name: "Rapoo VT3S Pro V2",
     kind: "mouse",
     manufacturer: "Rapoo",
     mode: Mode::Stream(parse),

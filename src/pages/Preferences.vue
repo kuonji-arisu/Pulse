@@ -62,9 +62,9 @@ const themes = [
         unit="%"
         v-model="threshold"
         :min="1"
-        :max="100"
+        :max="99"
         start="1%"
-        end="100%"
+        end="99%"
         :disabled="store.saving"
         @commit="save"
       />

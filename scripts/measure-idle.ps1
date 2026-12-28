@@ -1,5 +1,5 @@
 # Run after hiding Pulse. Only count this build and its WebView2 descendants.
-param([ValidateRange(1,300)][int]$Seconds = 30,
+param([ValidateRange(1,3600)][int]$Seconds = 30,
       [string]$Executable = (Join-Path $PSScriptRoot '../src-tauri/target/release/pulse.exe'))
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path $Executable).Path

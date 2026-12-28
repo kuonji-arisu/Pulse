@@ -20,6 +20,7 @@ use std::{
 };
 pub enum Event {
     Topology,
+    PreferencesChanged,
     Removed(String, Instant),
     Refresh(tokio::sync::oneshot::Sender<bool>),
     Sample(Binding, DeviceUpdate, u64),
@@ -106,13 +107,13 @@ pub fn run(
     let mut monitor = Monitor::default();
     let mut deadline = Instant::now();
     let mut discovery = Discovery::Starting;
-    let mut retry: Option<Instant> = None;
+    let mut next_publish: Option<Instant> = None;
     loop {
         let now = Instant::now();
-        if retry.is_some_and(|at| at <= now) {
-            retry = publish(monitor.registry.snapshot(), None, discovery);
+        if next_publish.is_some_and(|at| at <= now) {
+            next_publish = publish(monitor.registry.snapshot(), None, discovery);
         }
-        let remaining = retry
+        let remaining = next_publish
             .map_or(deadline, |at| deadline.min(at))
             .saturating_duration_since(Instant::now());
         let event = if remaining.is_zero() {
@@ -132,6 +133,7 @@ pub fn run(
                 monitor.retire(endpoint);
                 None
             }
+            Ok(Event::PreferencesChanged) => None,
             Ok(Event::Topology) => {
                 deadline = deadline.min(Instant::now() + Duration::from_millis(350));
                 continue;
@@ -165,7 +167,7 @@ pub fn run(
                 deadline = Instant::now() + delay;
                 if changed || next != discovery {
                     discovery = next;
-                    retry = publish(monitor.registry.snapshot(), None, discovery);
+                    next_publish = publish(monitor.registry.snapshot(), None, discovery);
                 }
                 if let Ok(Event::Refresh(reply)) = event {
                     // The caller may already have closed its panel.
@@ -174,6 +176,6 @@ pub fn run(
                 continue;
             }
         };
-        retry = publish(monitor.registry.snapshot(), commit, discovery);
+        next_publish = publish(monitor.registry.snapshot(), commit, discovery);
     }
 }
