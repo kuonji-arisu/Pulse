@@ -21,6 +21,9 @@ pub enum Capability {
         read: bool,
         charging: ChargingSupport,
     },
+    Lighting {
+        operations: Operations,
+    },
     Dpi {
         current: bool,
         operations: Operations,
@@ -200,8 +203,11 @@ impl Registry {
 
 impl Profile {
     pub fn supports(&self, operation: Operation) -> bool {
-        self.capabilities.iter().any(
-            |c| matches!(c, Capability::Dpi { operations, .. } if operations.contains(&operation)),
-        )
+        self.capabilities.iter().any(|capability| match capability {
+            Capability::Dpi { operations, .. } | Capability::Lighting { operations } => {
+                operations.contains(&operation)
+            }
+            _ => false,
+        })
     }
 }

@@ -27,7 +27,7 @@ struct Monitor {
     retiring: HashMap<EndpointId, JoinHandle<()>>,
 }
 // Coalesce unresolved edits into one process-local notice. A reused HID path
-// never identifies the mouse that was being edited.
+// never identifies the device that was being edited.
 #[derive(Default)]
 struct Warnings {
     revision: u64,
@@ -83,19 +83,9 @@ impl Monitor {
         }
         session.dispatch(request);
     }
-    fn revoke(&mut self, binding: Binding) {
-        if let Some(session) = self
-            .sessions
-            .get_mut(&binding.route.endpoint)
-            .filter(|s| s.binding == binding)
-        {
-            session.revoke_commands();
-        }
-    }
     fn retire(&mut self, endpoint: EndpointId) {
         let session = self.sessions.remove(&endpoint).unwrap();
         self.registry.remove(session.binding);
-        drop(session.wake);
         self.retiring.insert(endpoint, session.worker);
     }
     fn scan(&mut self, tx: &SyncSender<Event>, manual: bool) -> Result<bool, hidapi::HidError> {
@@ -125,7 +115,7 @@ impl Monitor {
                     && adapter.acquisition.policy.on_refresh
                     && adapter.acquisition.query.is_some()
                 {
-                    let _ = session.wake.try_send(());
+                    session.refresh();
                 }
                 continue;
             }
@@ -198,7 +188,7 @@ pub fn run(
             }
             Ok(Event::Completed(binding, lease, outcome, reply, wrote)) => {
                 let (commit, result) =
-                    monitor.complete(binding, lease.upgrade().is_some(), outcome, wrote);
+                    monitor.complete(binding, lease.strong_count() > 0, outcome, wrote);
                 let warn = matches!(result, Err(CommandError::Unconfirmed));
                 let _ = reply.send(result);
                 if commit.is_none() && !warn {
@@ -224,16 +214,12 @@ pub fn run(
             }
 
             Ok(Event::Sample(binding, update, time)) => {
-                if update.available == Some(&[]) {
-                    monitor.revoke(binding)
-                }
                 let Some(commit) = monitor.registry.commit(binding, update, time) else {
                     continue;
                 };
                 Some(commit)
             }
             Ok(Event::Status(binding, status)) => {
-                monitor.revoke(binding);
                 if !monitor.registry.status(binding, status) {
                     continue;
                 }

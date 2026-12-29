@@ -1,10 +1,16 @@
-type Operation = "inspectStages" | "selectStage" | "setDpi";
+type Operation = "inspectStages" | "selectStage" | "setDpi" | "setLight";
+export interface Lighting {
+  profile: number;
+  backlight: number;
+  indicator: number;
+}
 export type Capability =
   | {
       kind: "battery";
       read: boolean;
       charging: "unknown" | "unsupported" | "supported";
     }
+  | { kind: "lighting"; operations: Operation[] }
   | { kind: "dpi"; current: boolean; operations: Operation[] };
 type Sample<T> = { value: T; time: number };
 const statuses = {
@@ -20,6 +26,7 @@ export interface LiveState {
   samples: {
     level: Sample<number> | null;
     charging: Sample<boolean> | null;
+    lighting: Sample<Lighting> | null;
     dpi: Sample<number> | null;
     pollingRate: Sample<number> | null;
   };
@@ -36,7 +43,7 @@ export interface Device {
   id: string;
   generation: number;
   available: Operation[];
-  edits: { dpi: number | null };
+  edits: { dpi: number | null; lighting: number | null };
   model: string;
   name: string;
   kind: string;
@@ -79,6 +86,7 @@ export function deviceHint(
 export interface DeviceStatus {
   hint: string;
   device: Device;
+  lighting: Lighting | null;
   reading: Reading;
   age: string;
   stale: boolean;
@@ -127,6 +135,7 @@ export function present(
     device,
     reading,
     age: age(reading.time, now),
+    lighting: samples.lighting?.value ?? null,
     stale: expired(samples.level),
     hint: deviceHint(
       connection,

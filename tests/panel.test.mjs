@@ -85,7 +85,7 @@ test("unconfirmed edits survive a new panel without assigning the warning to a d
   const pending = { ...snapshot, writeWarning: 5 };
   globalThis.testInvoke = async () => pending;
   await store.load();
-  assert.match(await home(), /原鼠标/);
+  assert.match(await home(), /原设备/);
   const ack = t.mock.fn(async () => {});
   globalThis.testInvoke = ack;
   await store.acknowledgeWrite();
@@ -94,7 +94,7 @@ test("unconfirmed edits survive a new panel without assigning the warning to a d
     { id: 5 },
   ]);
   store.apply(snapshot);
-  assert.doesNotMatch(await home(), /原鼠标/);
+  assert.doesNotMatch(await home(), /原设备/);
 });
 test("details keep last samples and explain recovery", async () => {
   for (const [connection, reason] of Object.entries({
@@ -252,5 +252,40 @@ test("only inspectable details offer explicit DPI reads", async () => {
       inspect && availableNow && connection === "reporting",
     );
   }
+  assert.equal(calls, 0);
+});
+
+test("keyboard lights appear only in details without an implicit query", async () => {
+  let calls = 0;
+  globalThis.testInvoke = async () => {
+    calls++;
+  };
+  store.apply({
+    ...snapshot,
+    version: 11,
+    devices: [
+      {
+        ...device,
+        connection: "reporting",
+        available: ["setLight"],
+        edits: { lighting: 1 },
+        capabilities: [
+          ...device.capabilities,
+          { kind: "lighting", operations: ["setLight"] },
+        ],
+        samples: {
+          ...device.samples,
+          lighting: {
+            value: { profile: 0, backlight: 60, indicator: 0 },
+            time: 1,
+          },
+        },
+      },
+    ],
+  });
+  assert.doesNotMatch(await home(), /键盘灯光/);
+  const html = await details();
+  assert.match(html, /仅背光灯开启/);
+  assert.match(html, /aria-checked="true"/);
   assert.equal(calls, 0);
 });

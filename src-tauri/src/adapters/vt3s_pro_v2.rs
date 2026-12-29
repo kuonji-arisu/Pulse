@@ -42,31 +42,32 @@ pub(super) fn probe(d: &DeviceInfo) -> Option<Adapter> {
 
 pub(crate) const WIRELESS: Adapter = Adapter {
     acquisition: Acquisition::listen(parse),
-    execute: Some(|api, info, command, guard, telemetry| {
-        if probe(info).is_none() || info.product_id() != 0x14a6 {
-            return CommandError::Unavailable.into();
-        }
-        let reports = match Reports::open(api, info, 14, 15) {
-            Ok(r) => r,
-            Err(e) => return e.into(),
-        };
-        match command {
-            #[cfg(test)]
-            DeviceCommand::SetLight(_) => CommandError::Unavailable.into(),
-            DeviceCommand::Dpi(action) => {
-                match nrf54::execute(
-                    |p, n| reports.send(p, n),
-                    |id| reports.feature(id),
-                    action,
-                    guard,
-                    telemetry,
-                ) {
-                    Ok(readback) => observed(readback),
-                    Err(error) => error.into(),
+    execute: Some(super::CommandChannel::Independent(
+        |api, info, command, guard, telemetry| {
+            if probe(info).is_none() || info.product_id() != 0x14a6 {
+                return CommandError::Unavailable.into();
+            }
+            let reports = match Reports::open(api, info, 14, 15) {
+                Ok(r) => r,
+                Err(e) => return e.into(),
+            };
+            match command {
+                DeviceCommand::SetLight(_) => CommandError::Unavailable.into(),
+                DeviceCommand::Dpi(action) => {
+                    match nrf54::execute(
+                        |p, n| reports.send(p, n),
+                        |id| reports.feature(id),
+                        action,
+                        guard,
+                        telemetry,
+                    ) {
+                        Ok(readback) => observed(readback),
+                        Err(error) => error.into(),
+                    }
                 }
             }
-        }
-    }),
+        },
+    )),
     capabilities: &[
         BATTERY,
         Capability::Dpi {

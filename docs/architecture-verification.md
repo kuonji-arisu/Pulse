@@ -18,7 +18,7 @@ Real hardware writes require a separate controlled run. Simulated devices are ex
 ## Evidence
 
 - [Registry and IPC](../src-tauri/src/acceptance.rs) cover scalar readings, operation eligibility, two receiver addresses, unchanged values, profile changes and a second model reusing GLW with interleaved unsolicited packets.
-- [Feature dependencies](../src-tauri/src/core/observation.rs) cover independent lighting zones and a shared profile. [Queue tests](../src-tauri/src/session/tests.rs) run a test-only lighting action and reject a revoked lease. The model and lighting fixtures have no production probe.
+- [Feature dependencies](../src-tauri/src/core/observation.rs) cover independent lighting zones and a shared profile. [Queue tests](../src-tauri/src/session/tests.rs) check lighting admission, readback, registry commit, snapshot and reply marks, and reject an expired grant. [Receiver tests](../src-tauri/src/protocols/nrf54/tests.rs) interrupt edits before and after X, including permission recovery. [Hybrid replay](../src-tauri/src/acceptance.rs) checks 56, 96 and 128 byte reports interleaved with query responses. See [G87 V2](g87-v2.md) for the subsequent physical test.
 - [Protocol replay](../src-tauri/src/protocols/nrf54/tests.rs) checks exact bytes, mid-read changes, queued edits, partial writes and lost acknowledgements. [Command tests](../src-tauri/src/command.rs) compare serialized reply and snapshot marks.
 - [Frontend checks](../tests/) cover card data, explicit reads, repeated edits, inspect-only permissions, late responses and dependency boundaries. [Release measurements](performance.md) use the same two cards for readiness.
 

@@ -61,14 +61,14 @@ Each binding gets a new generation. Validate it before accepting data, errors or
 
 Each current integration uses a single-address HID session. The VT3S Pro V2 receiver exposes independent collections for telemetry, command output and responses. The session matches these collections by Windows container ID. This match identifies the receiver only. A real multi-device receiver still needs protocol-specific addressing and reply dispatch.
 
-[Acquisition](src-tauri/src/acquisition.rs) combines optional stream and query parsers. An adapter declares connect, refresh and periodic triggers independently. A single reader recognizes query replies and forwards interleaved stream packets within the query budget. One trigger sends at most one request. A failed query on a hybrid channel leaves its stream running. Explicit configuration reads use the command queue. The current command worker requires independent HID collections. A device sharing a response channel with commands must multiplex them on that channel's reader.
+[Acquisition](src-tauri/src/acquisition.rs) combines optional stream and query parsers. An adapter declares connect, refresh and periodic triggers independently. A single reader recognizes query replies and forwards interleaved stream packets within the query budget. Each trigger runs one bounded query sequence. A failed query on a hybrid channel leaves its stream running. Explicit configuration reads use the command queue. Adapters declare the command channel. The G87 V2 serializes polls and commands on the same worker. The VT3S receiver uses independent HID collections.
 
 ### Device commands
 
 Route explicit device actions through [DeviceCommand](src-tauri/src/command.rs). Add an enum variant, a typed response and adapter support when introducing a new operation. Reuse the coordinator events, session queue, deadlines and result handling. Allocate a worker per independent communication resource. Features sharing a response channel share its worker.
 
 1. Vue submits a logical ID, binding generation and typed action. Opening, refreshing or closing a page never requests configuration.
-2. The coordinator checks the active binding, reporting state, adapter availability and capability. A disconnect or incompatible link revokes queued and in-flight access. Recovery requires a new request.
+2. The coordinator checks the active binding, reporting state, adapter availability and capability. The reader revokes each lost operation as it accepts a report, before enqueueing the event. Disconnect invalidates all grants. Queued and in-flight commands hold weak references to their original grants. Recovery requires a new request.
 3. The worker checks a single deadline, including queue time, before each exchange and retry. Reject abandoned requests before the first write. After a write begins, finish verification within the same deadline while the binding remains valid. Never retry a write blindly. The deadline stops subsequent I/O. It cannot interrupt an OS call already blocked inside HIDAPI.
 4. Return the operation result and any verified observation independently. Commit valid readback even on a mismatch. Discard observations from retired bindings. If a write may have happened without reliable confirmation, report an unconfirmed change and let the user reread the device.
 
@@ -94,7 +94,7 @@ Check identity, generation, permission and parameters at admission. At dequeue c
 2. **Preserve write uncertainty.** Reject a known conflict before the first write with `Conflict`. If the binding is lost before writing, return `Unavailable`. Once a write may have reached hardware, return `Unconfirmed` if verification is incomplete, even after retirement. Reject stale device data independently of the warning.
 3. **Reuse verified readback.** A complete readback after the last write remains sufficient until another write or conflicting observation. Keep the last reliable observation even if a later exchange fails. Never present a pre-write sample as confirmation.
 
-Rust must retain unresolved warnings in memory across panel destruction and session retirement. A warning belongs to the original operation. Associate it with a reconnected device only when identity is reliable. Otherwise keep it as an unassigned warning. Pulse groups unassigned DPI warnings in a single home notice until acknowledged or the process exits. Acknowledging an older notice cannot dismiss a newer one.
+Rust must retain unresolved warnings in memory across panel destruction and session retirement. A warning belongs to the original operation. Associate it with a reconnected device only when identity is reliable. Otherwise keep it as an unassigned warning. Pulse groups unassigned write warnings in a single home notice until acknowledged or the process exits. Acknowledging an older notice cannot dismiss a newer one.
 
 ## Capabilities and state
 
@@ -109,7 +109,7 @@ Keep four questions independent.
 
 Rust enums and TypeScript discriminated unions describe shared capabilities. Device category controls presentation. Manufacturer is display metadata. Reevaluate capabilities when a binding, configuration or adaptation changes. Ordinary telemetry reuses the profile.
 
-The current capabilities are battery and DPI. Current DPI telemetry, stage inspection, stage selection and value editing are separate permissions. Intersect declared operations with runtime availability. Missing runtime evidence grants no access. The VT3S Pro V2 receiver supports DPI adjustment. Its wired profile remains read-only. Polling rate exists in the sample model for replay coverage. Neither adapter advertises a polling-rate control.
+The current capabilities are battery, DPI and [keyboard lighting](docs/g87-v2.md). Current DPI telemetry, stage inspection, stage selection and value editing are separate permissions. Intersect declared operations with runtime availability. Missing runtime evidence grants no access. The VT3S Pro V2 receiver supports DPI adjustment. Its wired profile remains read-only. Polling rate exists in the sample model for replay coverage. Neither adapter advertises a polling-rate control.
 
 ### Atomic updates
 
@@ -144,8 +144,8 @@ Discovery registers HID notifications before enumeration. It coalesces scans ove
 | Integration | Normal acquisition | Manual refresh |
 | --- | --- | --- |
 | [Rapoo VT3S Pro V2](docs/vt3s-pro-v2.md) | Passive status reports | Rescan and wait for a report |
-| G87 V2 over USB | One GLW query every 30 seconds | Wake the polling worker |
-| G87 V2 over 2.4 GHz | One GLW query every 180 seconds | Wake the polling worker |
+| G87 V2 over USB | Read active profile and GLW configuration every 30 seconds | Wake the polling worker |
+| G87 V2 over 2.4 GHz | Read active profile and GLW configuration every 180 seconds | Wake the polling worker |
 
 Manual refresh acknowledges enumeration and scheduling. It does not promise a new reading. The panel reads the Rust cache through the snapshot command. The snapshot command and devices event share a payload with devices (including profiles), discovery status and the IDs of devices with unsuccessful alert delivery. Starting, ready with no devices, and failed discovery are distinct. A failed scan keeps the previous list and retries after five seconds. A successful scan clears the warning even when the device list is unchanged. Each cache replacement receives an increasing version within the process. Vue rejects older snapshots regardless of whether they arrive by event or command. A change publishes immediately. Equal observations update the cache and schedule a single trailing publication at the end of the 30-second window. The coordinator waits for the earliest scan, notification retry or publication deadline.
 
@@ -171,7 +171,7 @@ Keep direct HID access in the session until a second transport demonstrates a sh
 
 ## Verification
 
-Run the checks relevant to the change from the repository root. The DPI interaction test runs in headless Chrome with simulated IPC. Set `CHROME_PATH` if Chrome is installed outside the default Windows location. CI requires this test.
+Run the checks relevant to the change from the repository root. The DPI and lighting interaction tests run in headless Chrome with simulated IPC. Set `CHROME_PATH` if Chrome is installed outside the default Windows location. CI requires this test.
 
 ```sh
 pnpm test

@@ -1,6 +1,6 @@
 use super::*;
 #[test]
-fn t12_single_query_ignores_unrelated_reply() {
+fn t12_profile_and_config_ignore_unrelated_reply() {
     let plan = crate::adapters::g87_v2::profile(0x3033)
         .unwrap()
         .acquisition;
@@ -14,6 +14,9 @@ fn t12_single_query_ignores_unrelated_reply() {
             |buf, _| {
                 reads += 1;
                 if reads == 2 {
+                    buf[..64].copy_from_slice(&crate::protocols::glw::base_reply());
+                }
+                if reads == 3 {
                     buf[..5].copy_from_slice(&[170, 5, 0, 28, 56]);
                     buf[40] = 228;
                 }
@@ -22,7 +25,7 @@ fn t12_single_query_ignores_unrelated_reply() {
             |_| true,
         )
         .unwrap();
-    assert_eq!((writes, reads), (1, 2));
+    assert_eq!((writes, reads), (2, 3));
     assert_eq!(update.level, crate::core::state::Patch::Set(100));
 }
 
@@ -40,52 +43,101 @@ fn poll_backoff_is_bounded_and_resets_on_success() {
 #[test]
 fn simulated_light_uses_the_same_queue_and_lease() {
     use crate::{
+        adapters::g87_v2,
         command::{DeviceCommand, Outcome, Response},
         core::identity::{EndpointId, Route},
-        features::Operation,
+        protocols::glw,
     };
-    let binding = Binding {
-        route: Route {
+    let mut registry = crate::core::Registry::default();
+    let keyboard = g87_v2::profile(0x3033).unwrap();
+    let binding = registry.bind(
+        Route {
             endpoint: EndpointId::from_path(b"mock"),
             address: Some(1),
         },
-        generation: 1,
+        keyboard.profile(),
+        None,
+    );
+    let grants = Arc::new(Grants::default());
+    let observations = Observations::new(&grants);
+    let mut data = [0u8; 64];
+    data[..5].copy_from_slice(&[170, 5, 0, 0, 56]);
+    data[16] = 1;
+    data[32] = 2;
+    let mut writes = vec![];
+    let mut exchange = |packet: &[u8], accept: &dyn Fn(&[u8]) -> bool| {
+        let mut reply = match packet[2] {
+            4 => glw::base_reply(),
+            5 => data,
+            6 => {
+                writes.push((packet[9], packet[25]));
+                data[17..34].copy_from_slice(&packet[9..26]);
+                return None;
+            }
+            _ => panic!(),
+        };
+        reply[3] = reply[4..].iter().copied().fold(0u8, u8::wrapping_add);
+        assert!(accept(&reply));
+        Some(reply.to_vec())
     };
-    let observations = Observations::default();
-    observations.lock().available = &[Operation::SetLight];
+    let mut initial = (keyboard.acquisition.query.unwrap().run)(&mut exchange).unwrap();
+    initial.accept(&mut observations.lock(), 1);
     let (queue, rx) = mpsc::sync_channel(2);
     let (events, results) = mpsc::sync_channel(2);
-    let lease = Arc::new(());
-    let (first, received) = Request::new(DeviceCommand::SetLight(45));
-    let (expired, denied) = Request::new(DeviceCommand::SetLight(70));
-    queue.send((first, Arc::downgrade(&lease))).unwrap();
+    registry.commit(binding, initial, 1).unwrap();
+    let light = crate::features::lighting::Lighting {
+        profile: 0,
+        effects: [1, 2],
+        backlight: 100,
+        indicator: 100,
+    };
+    let cmd = || {
+        DeviceCommand::SetLight(crate::features::lighting::Toggle {
+            enabled: true,
+            changed_seq: 1,
+        })
+    };
+    let (first, received) = Request::new(cmd());
+    let (expired, denied) = Request::new(cmd());
+    let op = first.command.operation();
+    assert_eq!(
+        registry.command_target(&registry.snapshot()[0].id, binding.generation, op),
+        Some(binding)
+    );
+    queue.send((first, grants.lease(op))).unwrap();
     queue.send((expired, std::sync::Weak::new())).unwrap();
     drop(queue);
-    let mut writes = vec![];
-    serve(rx, binding, &events, &observations, |command, guard, _| {
-        let DeviceCommand::SetLight(value) = command else {
-            panic!()
-        };
-        guard.before_write().unwrap();
-        writes.push(value);
-        Outcome {
-            reply: Ok(Response::Light(value)),
-            sequence: 0,
-            sampled_at: 0,
-            observation: None,
-        }
-    });
+    serve(
+        rx,
+        binding,
+        &events,
+        &observations,
+        |command, guard, obs| {
+            g87_v2::toggle(&mut exchange, command, guard, obs).unwrap_or_else(Outcome::from)
+        },
+    );
     for expected in [true, false] {
         let Event::Completed(b, _, outcome, reply, wrote) = results.try_recv().unwrap() else {
             panic!()
         };
         assert_eq!((b, wrote), (binding, expected));
+        if expected {
+            registry
+                .commit(b, outcome.observation.unwrap(), outcome.sampled_at)
+                .unwrap();
+            let snapshot = serde_json::to_value(&registry.snapshot()[0]).unwrap();
+            let response = serde_json::to_value(outcome.reply.as_ref().unwrap()).unwrap();
+            assert_eq!(snapshot["edits"]["lighting"], 2);
+            assert_eq!(response["data"]["changedSeq"], 2);
+            assert_eq!(snapshot["samples"]["lighting"]["value"]["indicator"], 100);
+        }
         reply.send(outcome.reply).unwrap();
     }
-    assert_eq!(writes, [45]);
+    assert_eq!(observations.lock().lighting.value, Some(light));
+    assert_eq!(writes, [(100, 100)]);
     assert!(matches!(
         received.blocking_recv(),
-        Ok(Ok(Response::Light(45)))
+        Ok(Ok(Response::Light(v))) if v.lighting==light
     ));
     assert!(matches!(
         denied.blocking_recv(),

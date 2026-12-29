@@ -177,6 +177,7 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
     ) -> Result<Readback> {
         let mut first = action.base().map(|base| base.changed_seq);
         let operation = action.operation();
+        let checkpoint = std::cell::Cell::new(None);
         let mut guarded = Channel(|packet: &[u8]| {
             if packet[2] == WRITE {
                 let state = telemetry.lock();
@@ -187,18 +188,26 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
                     return Err(Error::Conflict);
                 }
                 guard.before_write()?;
+                // A dispatched write invalidates the previous readback even if its ACK is lost.
+                checkpoint.set(None);
             } else {
                 guard.check()?;
             }
             (self.0)(packet)
         });
-        guarded.apply(action, telemetry).map_err(|error| {
-            if guard.write_started() {
-                Error::Unconfirmed
-            } else {
-                error
-            }
-        })
+        guarded
+            .apply(action, telemetry, &checkpoint)
+            .or_else(|error| {
+                if let Some(mut verified) = checkpoint.take() {
+                    verified.error = Some(Error::Unconfirmed);
+                    return Ok(verified);
+                }
+                Err(if guard.write_started() {
+                    Error::Unconfirmed
+                } else {
+                    error
+                })
+            })
     }
     fn check_target(&mut self, config: &Config, stamp: Stamp, telemetry: &Telemetry) -> Result<()> {
         let reading = config.reading();
@@ -220,7 +229,12 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
         Ok(actual.observed(stamp, (&actual != expected).then_some(Error::Unconfirmed)))
     }
 
-    fn apply(&mut self, action: Action, telemetry: &Telemetry) -> Result<Readback> {
+    fn apply(
+        &mut self,
+        action: Action,
+        telemetry: &Telemetry,
+        checkpoint: &std::cell::Cell<Option<Readback>>,
+    ) -> Result<Readback> {
         let stamp = Stamp::begin(telemetry);
         let mut expected = self.config()?;
         let current = expected.settings();
@@ -283,6 +297,7 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
                         if verified.error.is_some() {
                             return Ok(verified);
                         }
+                        checkpoint.set(Some(verified));
                     }
                 }
                 let verified = self.verify(&expected, telemetry)?;

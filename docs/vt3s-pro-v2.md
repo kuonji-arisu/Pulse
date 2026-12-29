@@ -55,3 +55,5 @@ Recheck the profile and active stage immediately before the first write. Two sta
 The receiver writes X and Y independently. A physical button press can race the final check, and disconnecting after X can leave 810 × 800 DPI. Pulse cannot guarantee atomic updates. Do not retry or roll back blindly. If an ACK is lost, reuse a complete matching readback when no further write or conflict intervenes. If the result remains uncertain, warn the user to reread both axes before editing again.
 
 If a matching final readback overlaps a report of the original or X-only state on the same profile and stage, allow one additional read under the original deadline. Never resend a write. A conflicting stage or profile report bypasses this retry. If a conflict remains, the session rejects the stale readback and reports the edit as unconfirmed.
+
+If X loses its acknowledgement, retain its verified readback until Y passes the final write guard. An interrupted edit remains unconfirmed. Once Y is dispatched, only a subsequent readback can confirm the pair.

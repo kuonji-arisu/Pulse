@@ -281,9 +281,19 @@ fn t12_protocol_replay() {
     for (pid, interval, link) in [(0x2015, 30, "USB"), (0x3033, 180, "2.4 GHz")] {
         let adapter = g87_v2::profile(pid).unwrap();
         let q = adapter.acquisition.query.unwrap();
-        let parse = q.parse;
+        let parse = |reply: &[u8]| {
+            (q.run)(&mut |p, accept| {
+                let b = if p[2] == 4 {
+                    crate::protocols::glw::base_reply().to_vec()
+                } else {
+                    assert_eq!(&p[..6], &[0, 85, 5, 0, 56, 56]);
+                    reply.to_vec()
+                };
+                accept(&b).then_some(b)
+            })
+        };
         assert_eq!(adapter.acquisition.policy.interval, Some(interval));
-        assert_eq!(&q.request[..6], &[0, 85, 5, 0, 56, 56]);
+
         let mut reply = [0; 64];
         reply[..5].copy_from_slice(&[170, 5, 0, 28, 56]);
         reply[40] = 228;
@@ -900,31 +910,49 @@ fn another_model_reuses_query_protocol_with_interleaved_reports() {
         ..keyboard
     };
     let mut plan = model.acquisition;
-    plan.stream = Some(|packet| (packet == [1, 2]).then(|| level(35)));
-    let mut packets = vec![vec![1, 2], vec![0], vec![0; 64]];
-    packets[2][..5].copy_from_slice(&[170, 5, 0, 28, 56]);
-    packets[2][40] = 228;
-    let mut packets = packets.into_iter();
-    let mut levels = vec![];
-    let reply = plan
-        .exchange(
-            |bytes| {
-                assert_eq!(bytes, crate::protocols::glw::request());
-                Some(bytes.len())
-            },
-            |buf, _| {
-                let p = packets.next()?;
-                buf[..p.len()].copy_from_slice(&p);
-                Some(p.len())
-            },
-            |u| {
-                levels.push(u.level);
-                true
-            },
-        )
-        .unwrap();
-    levels.push(reply.level);
-    assert_eq!(levels, [Set(35), Set(100)]);
+    plan.stream = Some(|packet| {
+        (matches!(packet.len(), 56 | 96 | 128) && packet.iter().all(|&b| b == 1)).then(|| level(35))
+    });
+    for length in [56, 96, 128] {
+        let mut config = vec![0; 64];
+        config[..5].copy_from_slice(&[170, 5, 0, 28, 56]);
+        config[40] = 228;
+        let mut packets = [
+            crate::protocols::glw::base_reply().to_vec(),
+            vec![1; length],
+            vec![0],
+            config,
+            vec![1; length],
+        ]
+        .into_iter();
+        let mut read = |buf: &mut [u8], _: i32| {
+            let p = packets.next()?;
+            let n = buf.len().min(p.len());
+            buf[..n].copy_from_slice(&p[..n]);
+            Some(n)
+        };
+        let mut requests = vec![];
+        let mut levels = vec![];
+        let reply = plan
+            .exchange(
+                |bytes| {
+                    requests.push(bytes[2]);
+                    Some(bytes.len())
+                },
+                &mut read,
+                |u| {
+                    levels.push(u.level);
+                    true
+                },
+            )
+            .unwrap();
+        levels.push(reply.level);
+        let mut buf = [0; crate::acquisition::STREAM_BUFFER_SIZE];
+        let n = read(&mut buf, 5000).unwrap();
+        levels.push(plan.stream.unwrap()(&buf[..n]).unwrap().level);
+        assert_eq!(requests, [4, 5]);
+        assert_eq!(levels, [Set(35), Set(100), Set(35)]);
+    }
     assert_eq!(model.profile().poll_seconds, Some(180));
     assert_eq!(
         model.profile().capabilities,

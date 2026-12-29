@@ -1,28 +1,36 @@
 use super::{Acquisition, Adapter, Capability, DeviceInfo, DeviceUpdate, Patch};
-use crate::protocols::glw;
+use crate::{
+    acquisition::Exchange,
+    command::{CommandError as Error, DeviceCommand, Guard, Outcome, Response},
+    features::{lighting::OPERATIONS, Observations},
+    protocols::glw,
+};
 pub(super) fn probe(d: &DeviceInfo) -> Option<Adapter> {
     if d.vendor_id() != 0x3837
         || d.usage_page() != 1
         || d.usage() != 0
-        || !d.product_string()?.contains("G87")
+        || !d.product_string()?.contains(if d.product_id() == 0x2015 {
+            "G87"
+        } else {
+            "G87 V2"
+        })
     {
         return None;
     }
     profile(d.product_id())
 }
 pub(crate) fn profile(pid: u16) -> Option<Adapter> {
-    use crate::acquisition::{Parser, Policy, Query};
-    let (seconds, parse): (u64, Parser) = match pid {
+    use crate::acquisition::{Policy, Query};
+    let (seconds, run): (u64, fn(&mut Exchange<'_>) -> Option<DeviceUpdate>) = match pid {
         0x2015 => (30, |bytes| parse(bytes, "USB")),
         0x3033 => (180, |bytes| parse(bytes, "2.4 GHz")),
         _ => return None,
     };
-    const REQUEST: [u8; 65] = glw::request();
+
     let acquisition = Acquisition {
         stream: None,
         query: Some(Query {
-            request: &REQUEST,
-            parse,
+            run,
             buffer_size: 65,
             timeout_ms: 700,
             max_reads: 4,
@@ -39,20 +47,210 @@ pub(crate) fn profile(pid: u16) -> Option<Adapter> {
         kind: "keyboard",
         manufacturer: "MCHOSE",
         acquisition,
-        execute: None,
-        capabilities: &[Capability::Battery {
-            read: true,
-            charging: crate::core::ChargingSupport::Supported,
-        }],
+        execute: Some(super::CommandChannel::Shared(
+            |api, info, cmd, guard, obs| {
+                if probe(info).is_none() {
+                    return Error::Unavailable.into();
+                }
+                let Ok(dev) = info.open_device(api) else {
+                    return Error::Busy.into();
+                };
+                execute(&dev, cmd, guard, obs).unwrap_or_else(Outcome::from)
+            },
+        )),
+        capabilities: &[
+            Capability::Battery {
+                read: true,
+                charging: crate::core::ChargingSupport::Supported,
+            },
+            Capability::Lighting {
+                operations: OPERATIONS,
+            },
+        ],
     })
 }
 
-fn parse(bytes: &[u8], link: &'static str) -> Option<DeviceUpdate> {
-    let battery = glw::parse(bytes)?;
+fn parse(exchange: &mut Exchange<'_>, link: &'static str) -> Option<DeviceUpdate> {
+    // Battery telemetry is global even if the profile order is unavailable.
+    let profile = glw::profile(exchange);
+    let c = glw::config(exchange, profile.unwrap_or(0))?;
+    let editable = profile.is_some() && c.valid_lighting();
     Some(DeviceUpdate {
-        level: Patch::Set(battery.level),
-        charging: Patch::Set(battery.charging),
+        level: Patch::Set(c.level),
+        charging: Patch::Set(c.charging),
+        lighting: if editable {
+            Patch::Set(c.lighting)
+        } else {
+            Patch::Omitted
+        },
+        available: Some(if editable { OPERATIONS } else { &[] }),
         link: Some(link),
         ..Default::default()
     })
+}
+fn execute(
+    dev: &hidapi::HidDevice,
+    cmd: DeviceCommand,
+    g: &Guard,
+    obs: &Observations,
+) -> Result<Outcome, Error> {
+    let mut exchange = |packet: &[u8], accept: &dyn Fn(&[u8]) -> bool| {
+        g.check().ok()?;
+        if dev.write(packet).ok()? != packet.len() {
+            return None;
+        }
+        for _ in 0..4 {
+            g.check().ok()?;
+            let mut b = [0; 65];
+            let n = dev.read_timeout(&mut b, 700).ok()?;
+            if n == 0 {
+                break;
+            }
+            if accept(&b[..n]) {
+                return Some(b[..n].to_vec());
+            }
+        }
+        None
+    };
+    toggle(&mut exchange, cmd, g, obs)
+}
+pub(crate) fn toggle(
+    exchange: &mut Exchange<'_>,
+    cmd: DeviceCommand,
+    g: &Guard,
+    obs: &Observations,
+) -> Result<Outcome, Error> {
+    let DeviceCommand::SetLight(action) = &cmd else {
+        return Err(Error::Unavailable);
+    };
+    let previous = obs.lock().lighting.value.ok_or(Error::Unavailable)?;
+    let profile = glw::profile(exchange).ok_or(Error::Io)?;
+    let current = glw::config(exchange, profile).ok_or(Error::Io)?;
+    if !current.valid_lighting() {
+        return Err(Error::Invalid);
+    }
+    let result = |c: glw::Config, reply| Outcome {
+        reply,
+        sequence: obs.sequence(),
+        sampled_at: crate::core::observation::timestamp(),
+        observation: Some(DeviceUpdate {
+            lighting: Patch::Set(c.lighting),
+            ..Default::default()
+        }),
+    };
+    if current.lighting != previous {
+        return Ok(result(current, Err(Error::Conflict)));
+    }
+    let target = previous.target(action.enabled, &obs.lock().brightness);
+    if target == previous {
+        return Ok(result(current, Ok(Response::Light(target.into()))));
+    }
+    let packet = current.brightness_packet(target);
+    if glw::profile(exchange) != Some(profile) {
+        return Err(Error::Conflict);
+    }
+    {
+        let state = obs.lock();
+        cmd.check(&state)?;
+        g.before_write()?;
+    }
+    let _ack = exchange(&packet, &|b| glw::matches(&packet, b));
+    let actual = glw::config(exchange, profile).ok_or(Error::Unconfirmed)?;
+    if !actual.valid_lighting() || glw::profile(exchange) != Some(profile) {
+        return Err(Error::Unconfirmed);
+    }
+    let reply = if actual.lighting == target && actual.raw[10..25] == current.raw[10..25] {
+        Ok(Response::Light(target.into()))
+    } else {
+        Err(Error::Unconfirmed)
+    };
+    Ok(result(actual, reply))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{command::Request, features::lighting::Lighting};
+    use std::sync::Arc;
+
+    #[test]
+    fn profile_switch_mismatch_and_ack_loss() {
+        for (switched, ignored) in [(false, false), (false, true), (true, false)] {
+            let initial = Lighting {
+                profile: 1,
+                effects: [0, 12],
+                backlight: 65,
+                indicator: 20,
+            };
+            let obs = Observations::default();
+            let mut update = DeviceUpdate {
+                lighting: Patch::Set(initial),
+                available: Some(OPERATIONS),
+                ..Default::default()
+            };
+            update.accept(&mut obs.lock(), 1);
+            let command = serde_json::from_str(
+                r#"{"kind":"setLight","action":{"enabled":false,"changedSeq":1}}"#,
+            )
+            .unwrap();
+            let (r, _rx) = Request::new(command);
+            let lease = Arc::new(());
+            let guard = Guard {
+                lease: Arc::downgrade(&lease),
+                deadline: r.deadline,
+                caller: &r.reply,
+                started: &r.started,
+            };
+            let mut data = [0; 64];
+            data[..7].copy_from_slice(&[170, 5, 0, 0, 56, 64, 0]);
+            data[17] = 65;
+            data[33] = 20;
+            data[18..33].fill(12);
+            let (mut writes, mut reads) = (0, 0);
+            let mut exchange = |p: &[u8], accept: &dyn Fn(&[u8]) -> bool| {
+                assert_eq!(p[4], p[5..].iter().copied().fold(0u8, u8::wrapping_add));
+                let mut b = match p[2] {
+                    4 => {
+                        reads += 1;
+                        let mut b = glw::base_reply();
+                        if reads == 1 || !switched {
+                            b.swap(10, 11)
+                        }
+                        b
+                    }
+                    5 => data,
+                    6 => {
+                        writes += 1;
+                        assert_eq!(&p[5..9], &[17, 73, 0, 0]);
+                        assert_eq!((p[9], p[25]), (0, 0));
+                        assert_eq!(&p[10..25], &[12; 15]);
+                        if !ignored {
+                            data[17..34].copy_from_slice(&p[9..26]);
+                        }
+                        return None;
+                    }
+                    _ => panic!(),
+                };
+                b[3] = b[4..].iter().copied().fold(0u8, u8::wrapping_add);
+                accept(&b).then(|| b.to_vec())
+            };
+            let result =
+                toggle(&mut exchange, r.command, &guard, &obs).unwrap_or_else(Outcome::from);
+            assert_eq!(writes, usize::from(!switched));
+            if switched {
+                assert_eq!(result.reply.unwrap_err(), Error::Conflict);
+                continue;
+            }
+            if ignored {
+                assert_eq!(result.reply.unwrap_err(), Error::Unconfirmed);
+                assert_eq!(result.observation.unwrap().lighting, Patch::Set(initial));
+                continue;
+            }
+            let Ok(Response::Light(off)) = result.reply else {
+                panic!()
+            };
+            assert_eq!((off.lighting.backlight, off.lighting.indicator), (0, 0));
+            assert_eq!(off.lighting.target(true, &obs.lock().brightness), initial);
+        }
+    }
 }

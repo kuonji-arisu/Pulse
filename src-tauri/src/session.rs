@@ -1,14 +1,13 @@
 //! One reader per response channel. Replacements wait off the coordinator thread.
 use crate::{
-    acquisition::Acquisition,
-    adapters::Adapter,
+    adapters::{Adapter, CommandChannel},
     command::{CommandError, Guard, Request},
     core::{
         identity::Binding,
         state::{Connection, DeviceUpdate},
     },
     event::Event,
-    features::Observations,
+    features::{Grants, Observations},
 };
 use hidapi::{DeviceInfo, HidApi};
 use std::{
@@ -20,37 +19,33 @@ use std::{
     time::Duration,
 };
 
+type Job = (Request, std::sync::Weak<()>);
 pub struct Session {
     pub binding: Binding,
     pub started: std::time::Instant,
     pub path: std::ffi::CString,
-    pub wake: SyncSender<()>,
-    commands: SyncSender<(Request, std::sync::Weak<()>)>,
-    lease: Arc<()>,
+    wake: SyncSender<Option<Job>>,
+    commands: SyncSender<Option<Job>>,
+    grants: Arc<Grants>,
     pub worker: JoinHandle<()>,
 }
 
 impl Session {
+    pub fn refresh(&self) {
+        let _ = self.wake.try_send(None);
+    }
     pub fn dispatch(&self, request: Request) {
         use std::sync::mpsc::TrySendError;
-        match self
-            .commands
-            .try_send((request, Arc::downgrade(&self.lease)))
-        {
-            Ok(()) => {}
-            Err(TrySendError::Full((r, _))) => {
+        let lease = self.grants.lease(request.command.operation());
+        let job = (request, lease);
+        match self.commands.try_send(Some(job)) {
+            Ok(()) | Err(TrySendError::Full(None) | TrySendError::Disconnected(None)) => {}
+            Err(TrySendError::Full(Some((r, _)))) => {
                 let _ = r.reply.send(Err(CommandError::Busy));
             }
-            Err(TrySendError::Disconnected((r, _))) => {
+            Err(TrySendError::Disconnected(Some((r, _)))) => {
                 let _ = r.reply.send(Err(CommandError::Unavailable));
             }
-        }
-    }
-
-    // Existing weak references stay invalid after this link becomes writable again.
-    pub fn revoke_commands(&mut self) {
-        if Arc::weak_count(&self.lease) > 0 {
-            self.lease = Arc::new(());
         }
     }
 
@@ -71,8 +66,11 @@ impl Session {
     ) -> Self {
         let started = std::time::Instant::now();
         let path = info.path().to_owned();
-        let (wake, rx) = mpsc::sync_channel(1);
-        let (commands, requests) = mpsc::sync_channel::<(Request, std::sync::Weak<()>)>(1);
+        let (wake, rx) = mpsc::sync_channel::<Option<Job>>(1);
+        let independent = matches!(adapter.execute, Some(CommandChannel::Independent(_)));
+        let (commands, requests) = mpsc::sync_channel::<Option<Job>>(1);
+        let grants = Arc::new(Grants::default());
+        let observations = Observations::new(&grants);
         let worker = thread::spawn(move || {
             if let Some(previous) = previous {
                 let _ = previous.join();
@@ -80,17 +78,20 @@ impl Session {
             let mut plan = adapter.acquisition;
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Disconnected) => return,
-                Ok(()) => plan.policy.on_connect |= plan.policy.on_refresh,
+                Ok(None) => plan.policy.on_connect |= plan.policy.on_refresh,
+                Ok(Some((r, _))) => {
+                    let _ = r.reply.send(Err(CommandError::Unavailable));
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
             // The response collections are independent of the blocking telemetry reader.
-            let telemetry = &Observations::default();
+            let telemetry = &observations;
             thread::scope(|scope| {
-                if let Some(execute) = adapter.execute {
+                if let Some(CommandChannel::Independent(execute)) = adapter.execute {
                     let (api, info, tx) = (api.clone(), info.clone(), tx.clone());
                     scope.spawn(move || {
                         serve(
-                            requests,
+                            requests.into_iter().flatten(),
                             binding,
                             &tx,
                             telemetry,
@@ -100,23 +101,34 @@ impl Session {
                         )
                     });
                 }
-                run(api, info, plan, binding, rx, tx, telemetry)
+                run(
+                    api,
+                    info,
+                    Adapter {
+                        acquisition: plan,
+                        ..adapter
+                    },
+                    binding,
+                    rx,
+                    tx,
+                    telemetry,
+                )
             })
         });
         Self {
             started,
             path,
             binding,
+            commands: if independent { commands } else { wake.clone() },
             wake,
-            commands,
-            lease: Arc::new(()),
+            grants,
             worker,
         }
     }
 }
 
 fn serve(
-    requests: Receiver<(Request, std::sync::Weak<()>)>,
+    requests: impl IntoIterator<Item = Job>,
     binding: Binding,
     tx: &SyncSender<Event>,
     telemetry: &Observations,
@@ -175,12 +187,13 @@ impl PollBackoff {
 fn run(
     api: Arc<HidApi>,
     info: DeviceInfo,
-    plan: Acquisition,
+    adapter: Adapter,
     binding: Binding,
-    rx: Receiver<()>,
+    rx: Receiver<Option<Job>>,
     tx: SyncSender<Event>,
     telemetry: &Observations,
 ) {
+    let plan = adapter.acquisition;
     let mut backoff = PollBackoff::default();
     let send = |mut update: DeviceUpdate| {
         let mut latest = telemetry.lock();
@@ -196,17 +209,24 @@ fn run(
     loop {
         if plan.stream.is_none() && !query {
             let wait = due.map(|at| at.saturating_duration_since(std::time::Instant::now()));
-            match wait {
-                Some(d) => match rx.recv_timeout(d) {
-                    Err(RecvTimeoutError::Disconnected) => return,
-                    Err(RecvTimeoutError::Timeout) => query = true,
-                    Ok(()) => query = policy.on_refresh,
-                },
-                None => {
-                    if rx.recv().is_err() {
-                        return;
-                    }
-                    query = policy.on_refresh;
+            let work = match wait {
+                Some(d) => rx.recv_timeout(d),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match work {
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => query = true,
+                Ok(None) => query = policy.on_refresh,
+                Ok(Some(job)) => {
+                    serve([job], binding, &tx, telemetry, |cmd, g, t| {
+                        match adapter.execute {
+                            Some(CommandChannel::Shared(execute)) => {
+                                execute(&api, &info, cmd, g, t)
+                            }
+                            _ => CommandError::Unavailable.into(),
+                        }
+                    });
+                    continue;
                 }
             }
             if !query {
@@ -238,7 +258,7 @@ fn run(
                 let Some(parse) = plan.stream else {
                     break Connection::Reporting;
                 };
-                let mut b = [0; 256];
+                let mut b = [0; crate::acquisition::STREAM_BUFFER_SIZE];
                 let limit = if policy.on_refresh { 200 } else { 5000 };
                 let wait = due.map_or(limit, |at| {
                     at.saturating_duration_since(std::time::Instant::now())
@@ -250,7 +270,7 @@ fn run(
                 };
                 match rx.try_recv() {
                     Err(mpsc::TryRecvError::Disconnected) => return,
-                    Ok(()) => query = policy.on_refresh,
+                    Ok(None) => query = policy.on_refresh,
                     _ => {}
                 }
                 if n > 0 && parse(&b[..n]).is_some_and(|u| !send(u)) {
@@ -264,7 +284,7 @@ fn run(
         }
         {
             let mut state = telemetry.lock();
-            state.available = &[];
+            state.set_available(&[]);
             if tx.send(Event::Status(binding, failure)).is_err() {
                 return;
             }
@@ -275,7 +295,10 @@ fn run(
         let delay = if failure == Connection::Busy { 5 } else { 3 };
         match rx.recv_timeout(Duration::from_secs(delay)) {
             Err(RecvTimeoutError::Disconnected) => return,
-            Ok(()) => query = policy.on_refresh,
+            Ok(None) => query = policy.on_refresh,
+            Ok(Some((request, _))) => {
+                let _ = request.reply.send(Err(CommandError::Unavailable));
+            }
             Err(RecvTimeoutError::Timeout) => query = policy.on_connect,
         }
     }

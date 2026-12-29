@@ -22,23 +22,20 @@ use tokio::sync::oneshot;
 )]
 pub enum DeviceCommand {
     Dpi(dpi::Action),
-    #[cfg(test)]
-    SetLight(u8),
+    SetLight(crate::features::lighting::Toggle),
 }
 
 impl DeviceCommand {
     pub fn operation(&self) -> crate::features::Operation {
         match self {
             Self::Dpi(action) => action.operation(),
-            #[cfg(test)]
             Self::SetLight(_) => crate::features::Operation::SetLight,
         }
     }
     pub fn valid(&self) -> bool {
         match self {
             Self::Dpi(action) => action.valid(),
-            #[cfg(test)]
-            Self::SetLight(v) => *v <= 100,
+            Self::SetLight(v) => v.changed_seq > 0,
         }
     }
     pub fn check(&self, state: &Evidence) -> Result<(), CommandError> {
@@ -49,6 +46,9 @@ impl DeviceCommand {
             Self::Dpi(action) if !action.matches(state.dpi.changed_seq) => {
                 Err(CommandError::Conflict)
             }
+            Self::SetLight(toggle) if toggle.changed_seq != state.lighting.changed_seq => {
+                Err(CommandError::Conflict)
+            }
             _ => Ok(()),
         }
     }
@@ -57,8 +57,15 @@ impl DeviceCommand {
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum Response {
     Dpi(dpi::Settings),
-    #[cfg(test)]
-    Light(u8),
+    Light(crate::features::lighting::Confirmation),
+}
+impl Response {
+    fn stamp(&mut self, state: &Evidence) {
+        match self {
+            Self::Dpi(settings) => settings.base.changed_seq = state.dpi.changed_seq,
+            Self::Light(result) => result.changed_seq = state.lighting.changed_seq,
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, Serialize, PartialEq, Eq)]
@@ -128,7 +135,7 @@ impl Guard<'_> {
     }
     pub fn check(&self) -> Result<(), CommandError> {
         // Closing the UI does not interrupt an edit between two axis writes.
-        if self.lease.upgrade().is_none() || (self.caller.is_closed() && !self.write_started()) {
+        if self.lease.strong_count() == 0 || (self.caller.is_closed() && !self.write_started()) {
             return Err(CommandError::Unavailable);
         }
         if Instant::now() >= self.deadline {
@@ -146,20 +153,18 @@ impl Guard<'_> {
 impl Outcome {
     pub fn reconcile(mut self, latest: &mut Evidence, wrote: bool) -> Self {
         if let Some(update) = self.observation.as_mut() {
-            if let crate::core::state::Patch::Set(value) = update.dpi {
-                if latest.dpi.conflicts(self.sequence, value) {
-                    return if wrote {
-                        CommandError::Unconfirmed
-                    } else {
-                        CommandError::Conflict
-                    }
-                    .into();
+            let Some(time) = update.readback_time(latest, self.sequence, self.sampled_at) else {
+                return if wrote {
+                    CommandError::Unconfirmed
+                } else {
+                    CommandError::Conflict
                 }
-                self.sampled_at = self.sampled_at.max(latest.dpi.time);
-            }
-            update.accept(latest, self.sampled_at);
-            if let Ok(Response::Dpi(settings)) = &mut self.reply {
-                settings.base.changed_seq = latest.dpi.changed_seq;
+                .into();
+            };
+            self.sampled_at = time;
+            update.accept(latest, time);
+            if let Ok(response) = &mut self.reply {
+                response.stamp(latest);
             }
         }
         self

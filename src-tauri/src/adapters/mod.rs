@@ -13,13 +13,19 @@ pub type Handler =
     fn(&hidapi::HidApi, &DeviceInfo, DeviceCommand, &Guard, &Observations) -> Outcome;
 use crate::acquisition::Acquisition;
 #[derive(Clone, Copy)]
+pub enum CommandChannel {
+    Shared(Handler),
+    Independent(Handler),
+}
+
+#[derive(Clone, Copy)]
 pub struct Adapter {
     pub model: &'static str,
     pub name: &'static str,
     pub kind: &'static str,
     pub manufacturer: &'static str,
     pub acquisition: Acquisition,
-    pub execute: Option<Handler>,
+    pub execute: Option<CommandChannel>,
     pub capabilities: &'static [Capability],
 }
 type Probe = fn(&DeviceInfo) -> Option<Adapter>;

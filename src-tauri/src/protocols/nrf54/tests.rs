@@ -7,7 +7,7 @@ use crate::{
 
 fn connected() -> Telemetry {
     let t = Telemetry::default();
-    t.lock().available = crate::features::dpi::EDITABLE;
+    t.lock().set_available(crate::features::dpi::EDITABLE);
     t
 }
 fn mock(
@@ -244,7 +244,9 @@ fn report_switch_with_same_dpi_prevents_write() {
         value: 810,
     };
     assert_eq!(
-        channel.apply(action, &telemetry).unwrap_err(),
+        channel
+            .apply(action, &telemetry, &Default::default())
+            .unwrap_err(),
         Error::Conflict
     );
     drop(device);
@@ -315,7 +317,9 @@ fn physical_switch_after_x_stops_y_and_keeps_new_stage() {
         base: initial.settings().base,
         value: 810,
     };
-    let result = channel.apply(action, &telemetry).unwrap();
+    let result = channel
+        .apply(action, &telemetry, &Default::default())
+        .unwrap();
     assert_eq!(result.error, Some(Error::Unconfirmed));
     assert_eq!(result.reading.stage, 0);
     assert_eq!(result.reading.axes, [400, 400]);
@@ -344,7 +348,9 @@ fn reports_of_the_edit_itself_do_not_abort_the_second_axis() {
             base: initial.settings().base,
             value: 810,
         };
-        let result = channel.apply(action, &telemetry).unwrap();
+        let result = channel
+            .apply(action, &telemetry, &Default::default())
+            .unwrap();
         assert_eq!(result.error, None);
         assert_eq!(result.reading.axes, [810, 810]);
         drop(device);
@@ -380,7 +386,9 @@ fn delayed_axis_report_during_verification_allows_one_read_only_check() {
             base: initial.settings().base,
             value: 810,
         };
-        let verified = channel.apply(action, &telemetry).unwrap();
+        let verified = channel
+            .apply(action, &telemetry, &Default::default())
+            .unwrap();
         assert_eq!(final_reads, Some(reads));
         assert_eq!(
             telemetry
@@ -445,5 +453,109 @@ fn switch_and_return_while_queued_or_reading_never_writes() {
         );
         drop(device);
         assert!(writes.is_empty());
+    }
+}
+
+#[test]
+fn verified_x_survives_only_until_y_is_dispatched() {
+    for sent_y in [false, true] {
+        let mut writes = vec![];
+        let mut device = mock(&mut writes, false);
+        let base = device.config().unwrap().settings().base;
+        let mut lease = Some(Arc::new(()));
+        let (r, _rx) = Request::new(DeviceCommand::Dpi(Action::Inspect));
+        let guard = Guard {
+            lease: Arc::downgrade(lease.as_ref().unwrap()),
+            deadline: r.deadline,
+            started: &r.started,
+            caller: &r.reply,
+        };
+        let mut after_x = 0;
+        let mut channel = Channel(|p: &[u8]| {
+            let result = (device.0)(p);
+            let address = u16::from_le_bytes([p[4], p[5]]);
+            if after_x > 0 && ((!sent_y && after_x == 6) || (sent_y && address == 0xcca)) {
+                lease.take();
+            }
+            if after_x > 0 || p[2] == WRITE {
+                after_x += 1;
+            }
+            result
+        });
+        let outcome = channel
+            .execute(Action::Set { base, value: 810 }, &guard, &connected())
+            .map(observed)
+            .unwrap_or_else(Outcome::from);
+        assert_eq!(outcome.reply.unwrap_err(), Error::Unconfirmed);
+        drop(device);
+        assert_eq!(writes.len(), if sent_y { 2 } else { 1 });
+        if sent_y {
+            assert!(outcome.observation.is_none());
+        } else {
+            assert_eq!(
+                outcome.observation.unwrap().dpi,
+                Patch::Set(Value::Active(Reading {
+                    profile: 1,
+                    stage: 1,
+                    axes: [810, 800]
+                }))
+            );
+        }
+    }
+}
+
+#[test]
+fn revoked_edits_never_revive_after_recovery() {
+    use crate::features::{dpi::EDITABLE, Grants, Operation};
+    for interrupt in [0, 1, 2] {
+        let grants = Arc::new(Grants::default());
+        let telemetry = Telemetry::new(&grants);
+        telemetry.lock().set_available(EDITABLE);
+        let inspect = grants.lease(Operation::InspectStages);
+        let mut writes = vec![];
+        let mut device = mock(&mut writes, false);
+        let base = device.config().unwrap().settings().base;
+        let (r, _rx) = Request::new(DeviceCommand::Dpi(Action::Inspect));
+        let guard = Guard {
+            lease: grants.lease(Operation::SetDpi),
+            deadline: r.deadline,
+            started: &r.started,
+            caller: &r.reply,
+        };
+        let revoke = || {
+            let mut state = telemetry.lock();
+            for operations in [&[Operation::InspectStages][..], EDITABLE] {
+                crate::core::state::DeviceUpdate {
+                    available: Some(operations),
+                    ..Default::default()
+                }
+                .accept(&mut state, 1);
+            }
+        };
+        if interrupt == 0 {
+            revoke()
+        }
+        let mut channel = Channel(|packet: &[u8]| {
+            if (interrupt == 1 && packet[4..6] == 0xc98u16.to_le_bytes())
+                || (interrupt == 2 && packet[2] == WRITE)
+            {
+                revoke()
+            }
+            (device.0)(packet)
+        });
+        let result = channel.execute(Action::Set { base, value: 810 }, &guard, &telemetry);
+        assert_eq!(
+            result.unwrap_err(),
+            if interrupt == 2 {
+                Error::Unconfirmed
+            } else {
+                Error::Unavailable
+            }
+        );
+        drop(device);
+        assert_eq!(writes.len(), usize::from(interrupt == 2));
+        assert_eq!(guard.lease.strong_count(), 0);
+        assert_eq!(inspect.strong_count(), 1);
+        assert_eq!(grants.lease(Operation::SetDpi).strong_count(), 1);
     }
 }

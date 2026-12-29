@@ -114,28 +114,4 @@ section {
 p {
   margin: 8px 0 24px;
 }
-.toggle {
-  width: 40px;
-  height: 22px;
-  border-radius: 12px;
-  padding: 3px;
-  justify-content: flex-start;
-  --button-bg: var(--muted);
-  --button-hover: var(--muted);
-}
-.toggle[aria-checked="true"] {
-  --button-bg: var(--primary);
-  --button-hover: var(--primary-hover);
-}
-.toggle:before {
-  content: "";
-  background: white;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  transition: transform var(--duration);
-}
-.toggle[aria-checked="true"]:before {
-  transform: translateX(18px);
-}
 </style>
