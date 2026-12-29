@@ -43,6 +43,7 @@ pub struct Device {
     pub id: DeviceId,
     pub generation: u64,
     pub commands_available: bool,
+    pub dpi_revision: u64,
     #[serde(flatten)]
     pub profile: Profile,
     pub samples: Samples,
@@ -64,6 +65,7 @@ pub struct Commit {
     pub changes: Changes,
     connection_changed: bool,
     freshness_restored: bool,
+    dpi_context_changed: bool,
 }
 
 impl Commit {
@@ -72,7 +74,7 @@ impl Commit {
     }
 
     pub fn requires_snapshot(&self) -> bool {
-        self.changed() || self.freshness_restored
+        self.changed() || self.freshness_restored || self.dpi_context_changed
     }
 }
 impl Registry {
@@ -90,6 +92,7 @@ impl Registry {
                 id,
                 generation: binding.generation,
                 commands_available: false,
+                dpi_revision: 0,
                 profile,
                 connection: Connection::Waiting,
                 samples: Samples::default(),
@@ -163,10 +166,14 @@ impl Registry {
         if let Some(link) = u.link {
             d.link = link;
         }
-        if old == (d.samples, d.connection, d.link, d.commands_available) {
+        let revision = u.dpi_revision.unwrap_or(d.dpi_revision);
+        let dpi_context_changed = revision != d.dpi_revision;
+        d.dpi_revision = revision;
+        if !dpi_context_changed && old == (d.samples, d.connection, d.link, d.commands_available) {
             return None;
         }
         let event = Commit {
+            dpi_context_changed,
             id: d.id.clone(),
             changes,
             connection_changed: old.1 != d.connection

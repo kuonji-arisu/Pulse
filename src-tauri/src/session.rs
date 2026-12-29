@@ -189,7 +189,10 @@ pub fn timestamp() -> u64 {
 }
 
 fn reconcile(latest: &mut crate::dpi::Latest, mut outcome: Outcome, wrote: bool) -> Outcome {
-    if let Some(reading) = outcome.observation.and_then(|u| u.dpi_reading) {
+    if let Some(update) = outcome.observation.as_mut() {
+        let Some(reading) = update.dpi_reading else {
+            return outcome;
+        };
         if latest.conflicts(outcome.sequence, reading) {
             return if wrote {
                 CommandError::Unconfirmed
@@ -198,7 +201,11 @@ fn reconcile(latest: &mut crate::dpi::Latest, mut outcome: Outcome, wrote: bool)
             }
             .into();
         }
-        latest.record(reading);
+        let revision = latest.record(reading);
+        update.dpi_revision = Some(revision);
+        if let Ok(crate::command::Response::Dpi(settings)) = &mut outcome.reply {
+            settings.dpi_revision = revision;
+        }
         outcome.sampled_at = outcome.sampled_at.max(latest.report_time);
     }
     outcome
@@ -214,11 +221,11 @@ fn run(
     telemetry: &Telemetry,
 ) {
     let mut backoff = PollBackoff::default();
-    let send = |update: DeviceUpdate| {
+    let send = |mut update: DeviceUpdate| {
         let mut latest = telemetry.lock();
         let time = timestamp();
         if let Some(reading) = update.dpi_reading {
-            latest.record(reading);
+            update.dpi_revision = Some(latest.record(reading));
             latest.report_time = time;
         }
         tx.send(Event::Sample(binding, update, time)).is_ok()
@@ -333,8 +340,9 @@ fn stream_and_command_observations_are_ordered_by_dpi_context() {
         }),
         reply: Err(Invalid),
     };
-    latest.record(original);
-    assert_eq!(latest.sequence, sequence);
+    let revision = latest.revision;
+    assert_eq!(latest.record(original), revision);
+    assert_eq!(latest.sequence, sequence + 1);
     for new in [
         Reading {
             stage: 0,
@@ -365,4 +373,43 @@ fn stream_and_command_observations_are_ordered_by_dpi_context() {
             .observation
             .is_some());
     }
+}
+
+#[test]
+fn returning_to_original_stage_without_an_intermediate_report_rejects_stale_success() {
+    use crate::dpi::{Latest, Reading};
+    let original = Reading {
+        profile: 0,
+        stage: 1,
+        axes: [800; 2],
+    };
+    let target = Reading {
+        stage: 0,
+        axes: [400; 2],
+        ..original
+    };
+    let mut latest = Latest::default();
+    latest.record(original);
+    let sequence = latest.sequence;
+    latest.record(original);
+    let outcome = Outcome {
+        sequence,
+        sampled_at: 101,
+        observation: Some(DeviceUpdate {
+            dpi_reading: Some(target),
+            ..Default::default()
+        }),
+        reply: Ok(crate::command::Response::Dpi(crate::dpi::Settings {
+            dpi_revision: 0,
+            revision: String::new(),
+            active: 0,
+            stages: vec![400, 800],
+            split: false,
+            max: 60000,
+        })),
+    };
+    let result = reconcile(&mut latest, outcome, true);
+    assert_eq!(result.reply.unwrap_err(), CommandError::Unconfirmed);
+    assert!(result.observation.is_none());
+    assert_eq!(latest.reading, Some(original));
 }

@@ -7,7 +7,7 @@ import {
   type DpiSettings,
 } from "../bridge";
 import type { Device } from "../devices";
-const props = defineProps<{ device: Device; current: number | null }>();
+const props = defineProps<{ device: Device }>();
 const config = ref<DpiSettings>();
 const value = ref<number | string>("");
 const index = ref(0);
@@ -27,30 +27,24 @@ const canApply = computed(() => {
         (value.value !== c.stages[c.active] || c.split)))
   );
 });
-let observedDuringRequest = false;
 function invalidate() {
   config.value = undefined;
   message.value = "DPI 已变化，请重新读取档位。";
 }
 watch(
-  () => props.current,
-  (next) => {
-    if (busy.value) {
-      observedDuringRequest = true;
-      return;
-    }
-    const c = config.value;
-    if (c && next !== c.stages[c.active]) invalidate();
+  () => props.device.dpiRevision,
+  (revision) => {
+    if (!busy.value && config.value && revision > config.value.dpiRevision)
+      invalidate();
   },
 );
 async function run(action: DpiAction) {
   if (busy.value) return;
-  observedDuringRequest = false;
   busy.value = true;
   message.value = "";
   try {
     const c = await dpi(props.device.id, props.device.generation, action);
-    if (observedDuringRequest && props.current !== c.stages[c.active]) {
+    if (props.device.dpiRevision > c.dpiRevision) {
       invalidate();
       return;
     }

@@ -48,6 +48,7 @@ pub struct DeviceUpdate {
     pub level: Patch<u8>,
     pub charging: Patch<bool>,
     pub dpi: Patch<u16>,
+    pub dpi_revision: Option<u64>,
     pub dpi_reading: Option<crate::dpi::Reading>,
     pub polling_rate: Patch<u16>,
     pub link: Option<&'static str>,

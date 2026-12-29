@@ -35,6 +35,7 @@ export interface Device {
   id: string;
   generation: number;
   commandsAvailable: boolean;
+  dpiRevision: number;
   model: string;
   name: string;
   kind: string;

@@ -30,6 +30,7 @@ export const acknowledgeWrite = (id: number) =>
   invoke<void>("acknowledge_write", { id });
 export const refresh = () => invoke<void>("refresh");
 export interface DpiSettings {
+  dpiRevision: number;
   revision: string;
   active: number;
   stages: number[];

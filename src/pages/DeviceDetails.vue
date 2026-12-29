@@ -30,7 +30,6 @@ const status = computed(() =>
         "
         :key="status.device.generation"
         :device="status.device"
-        :current="status.reading.dpi"
       />
       <dl class="caption">
         <dt>制造商</dt>

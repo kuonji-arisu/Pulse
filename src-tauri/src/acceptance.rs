@@ -663,3 +663,44 @@ fn receiver_dpi_readback() {
     }
     s.join();
 }
+
+#[test]
+fn context_only_change_publishes_even_in_the_same_second() {
+    let mut r = Registry::default();
+    let mouse = r.bind(route(b"mouse"), MOUSE.profile(), None);
+    let mut latest = crate::dpi::Latest::default();
+    let reading = crate::dpi::Reading {
+        profile: 0,
+        stage: 1,
+        axes: [800, 800],
+    };
+    let mut observe = |reading| DeviceUpdate {
+        dpi_revision: Some(latest.record(reading)),
+        ..dpi(800)
+    };
+    r.commit(mouse, observe(reading), 100).unwrap();
+    assert!(r.commit(mouse, observe(reading), 100).is_none());
+    for next in [
+        crate::dpi::Reading {
+            stage: 0,
+            ..reading
+        },
+        crate::dpi::Reading {
+            stage: 0,
+            axes: [800, 400],
+            ..reading
+        },
+        crate::dpi::Reading {
+            stage: 0,
+            axes: [800, 400],
+            profile: 1,
+        },
+    ] {
+        let commit = r.commit(mouse, observe(next), 100).unwrap();
+        assert!(!commit.changed());
+        assert!(commit.requires_snapshot());
+    }
+    let d = &r.snapshot()[0];
+    assert_eq!(d.dpi_revision, 4);
+    assert_eq!(d.samples.dpi.unwrap().value, 800);
+}
