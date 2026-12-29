@@ -1,13 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod acquisition;
 mod adapters;
 mod alerts;
 mod command;
 mod core;
-mod dpi;
+mod event;
+mod features;
 mod hotplug;
+mod ipc;
 mod monitor;
 mod panel;
 mod protocols;
+mod reports;
 mod session;
 mod settings;
 use crate::core::Device;
@@ -133,7 +137,7 @@ fn main() {
             snapshot,
             acknowledge_write,
             refresh,
-            command::device_command,
+            ipc::device_command,
             settings::preferences,
             panel::hide
         ])

@@ -17,10 +17,13 @@ pub struct Battery {
     pub level: u8,
     pub charging: bool,
 }
-pub fn request() -> [u8; 65] {
+pub const fn request() -> [u8; 65] {
     // GLW GetFuncConfig only. No device settings are written.
     let mut request = [0u8; 65];
-    request[..6].copy_from_slice(&[0, 0x55, 5, 0, 56, 56]);
+    request[1] = 0x55;
+    request[2] = 5;
+    request[4] = 56;
+    request[5] = 56;
     request
 }
 #[test]

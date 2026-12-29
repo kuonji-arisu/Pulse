@@ -48,6 +48,8 @@ Stage selection has simulation coverage only. Cable and Bluetooth writes, persis
 
 ## DPI consistency requirements
 
+The configuration token covers the profile, active stage and enabled X/Y pairs. The edit base also carries the last change sequence of the active reading. Reject a mismatched sequence at dequeue or before authorizing the first write. A switch and return is observable only if a report or verified read captures the intermediate state.
+
 Recheck the profile and active stage immediately before the first write. Two stages can share the same DPI. A battery change or a repeat of the same profile, stage and sensitivity leaves the edit valid. A stage or profile change requires a conflict check even when sensitivity is unchanged. After a stage selection, a report matching the requested stage in the same profile is expected. Report 7 alone cannot verify all enabled stages.
 
 The receiver writes X and Y independently. A physical button press can race the final check, and disconnecting after X can leave 810 × 800 DPI. Pulse cannot guarantee atomic updates. Do not retry or roll back blindly. If an ACK is lost, reuse a complete matching readback when no further write or conflict intervenes. If the result remains uncertain, warn the user to reread both axes before editing again.

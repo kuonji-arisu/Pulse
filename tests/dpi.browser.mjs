@@ -1,11 +1,11 @@
 import { createApp, h, nextTick, ref } from "vue";
-import DpiControl from "../src/components/DpiControl.vue";
+import DpiControl from "../src/features/dpi/DpiControl.vue";
 
-const dpiRevision = ref(1);
+const changedSeq = ref(1);
 const generation = ref(1);
 const calls = [];
+const ops = ref(["inspectStages", "selectStage", "setDpi"]);
 let settings = {
-  revision: "r",
   active: 1,
   stages: [400, 800, 1200, 1600],
   max: 60000,
@@ -20,12 +20,21 @@ window.__TAURI_INTERNALS__.invoke = async (name, args) => {
   )
     throw Error("Unexpected IPC");
   const { action } = args.command;
+  if (action.kind !== "inspect")
+    check(
+      action.base.changedSeq === changedSeq.value &&
+        action.base.configToken === "r",
+      "incorrect edit base",
+    );
   calls.push(action.kind);
-  const revision = dpiRevision.value + Number(action.kind === "select");
+  const revision = changedSeq.value + Number(action.kind === "select");
   if (onCommand) await onCommand();
   if (action.kind === "select")
     settings = { ...settings, active: action.index };
-  return { kind: "dpi", data: { ...settings, dpiRevision: revision } };
+  return {
+    kind: "dpi",
+    data: { ...settings, base: { changedSeq: revision, configToken: "r" } },
+  };
 };
 function check(ok, label) {
   if (!ok) throw Error(label);
@@ -54,7 +63,9 @@ async function run() {
         key: generation.value,
         device: {
           id: "test",
-          dpiRevision: dpiRevision.value,
+          edits: { dpi: changedSeq.value },
+          available: ops.value,
+          capabilities: [{ kind: "dpi", current: true, operations: ops.value }],
           generation: generation.value,
         },
       }),
@@ -64,7 +75,7 @@ async function run() {
   await tick();
   for (const i of [2, 3, 0, 1]) {
     await choose(i);
-    dpiRevision.value++;
+    changedSeq.value++;
     await nextTick();
     check(Number(get("input").value) === settings.stages[i], "wrong stage");
   }
@@ -81,9 +92,9 @@ async function run() {
   let finish;
   onCommand = () => new Promise((resolve) => (finish = resolve));
   await choose(2);
-  dpiRevision.value++;
+  changedSeq.value++;
   await nextTick();
-  dpiRevision.value++;
+  changedSeq.value++;
   await nextTick();
   finish();
   await tick();
@@ -114,7 +125,7 @@ async function run() {
     stages: [1200, 800, 1200, 1600],
     split: true,
   };
-  dpiRevision.value++;
+  changedSeq.value++;
   await nextTick();
   check(
     !get("input") && get('[role="status"]') && calls.length === count,
@@ -131,6 +142,14 @@ async function run() {
   generation.value++;
   await nextTick();
   check(!get("input") && calls.at(-1) === "inspect", "old session retained");
+  ops.value = ["inspectStages"];
+  await nextTick();
+  get(".read").click();
+  await tick();
+  check(
+    !get("input,select,.apply") && document.body.textContent.includes("1600"),
+    "inspect only",
+  );
 }
 run().then(
   () => (get("#result").textContent = "pass"),

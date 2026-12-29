@@ -1,8 +1,8 @@
-use super::{Adapter, Capability, DeviceInfo, DeviceUpdate, Mode, Patch};
+use super::{Acquisition, Adapter, Capability, DeviceInfo, DeviceUpdate, Patch};
 use crate::{
     command::{CommandError, DeviceCommand, Outcome, Response},
     protocols::{nrf54, status07},
-    session::Reports,
+    reports::Reports,
 };
 const BATTERY: Capability = Capability::Battery {
     read: true,
@@ -14,13 +14,17 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     name: "Rapoo VT3S Pro V2",
     kind: "mouse",
     manufacturer: "Rapoo",
-    mode: Mode::Stream(parse),
+    acquisition: Acquisition::listen(|bytes| {
+        let mut u = parse(bytes)?;
+        u.available = Some(&[]);
+        Some(u)
+    }),
     execute: None,
     capabilities: &[
         BATTERY,
         Capability::Dpi {
-            read: true,
-            write: false,
+            current: true,
+            operations: &[],
         },
     ],
 };
@@ -37,7 +41,8 @@ pub(super) fn probe(d: &DeviceInfo) -> Option<Adapter> {
 }
 
 pub(crate) const WIRELESS: Adapter = Adapter {
-    execute: Some(|api, info, command, guard| {
+    acquisition: Acquisition::listen(parse),
+    execute: Some(|api, info, command, guard, telemetry| {
         if probe(info).is_none() || info.product_id() != 0x14a6 {
             return CommandError::Unavailable.into();
         }
@@ -46,17 +51,27 @@ pub(crate) const WIRELESS: Adapter = Adapter {
             Err(e) => return e.into(),
         };
         match command {
-            DeviceCommand::Dpi(action) => match nrf54::execute(&reports, action, guard) {
-                Ok(readback) => observed(readback),
-                Err(error) => error.into(),
-            },
+            #[cfg(test)]
+            DeviceCommand::SetLight(_) => CommandError::Unavailable.into(),
+            DeviceCommand::Dpi(action) => {
+                match nrf54::execute(
+                    |p, n| reports.send(p, n),
+                    |id| reports.feature(id),
+                    action,
+                    guard,
+                    telemetry,
+                ) {
+                    Ok(readback) => observed(readback),
+                    Err(error) => error.into(),
+                }
+            }
         }
     }),
     capabilities: &[
         BATTERY,
         Capability::Dpi {
-            read: true,
-            write: true,
+            current: true,
+            operations: crate::features::dpi::EDITABLE,
         },
     ],
     ..ADAPTER
@@ -64,13 +79,12 @@ pub(crate) const WIRELESS: Adapter = Adapter {
 
 pub(crate) fn observed(readback: nrf54::Readback) -> Outcome {
     let settings = readback.settings;
-    let value = settings.stages[usize::from(settings.active)];
+
     Outcome {
         sequence: readback.sequence,
         sampled_at: readback.sampled_at,
         observation: Some(DeviceUpdate {
-            dpi: Patch::Set(value),
-            dpi_reading: Some(readback.reading),
+            dpi: Patch::Set(crate::features::dpi::Value::Active(readback.reading)),
             ..Default::default()
         }),
         reply: match readback.error {
@@ -85,9 +99,12 @@ fn parse(bytes: &[u8]) -> Option<DeviceUpdate> {
     Some(DeviceUpdate {
         level: Patch::Set(status.level),
         charging: Patch::Set(status.charging),
-        dpi: Patch::Set(status.dpi.axes[0]),
-        dpi_reading: Some(status.dpi),
-        commands_available: Some(status.link == 0),
+        dpi: Patch::Set(crate::features::dpi::Value::Active(status.dpi)),
+        available: Some(if status.link == 0 {
+            crate::features::dpi::EDITABLE
+        } else {
+            &[]
+        }),
         link: Some(match status.link {
             0 => "2.4 GHz",
             1 => "蓝牙",
@@ -107,7 +124,13 @@ fn maps_wire_status_to_device_reading() {
         (r.level, r.dpi, r.link, r.charging),
         (
             Patch::Set(0),
-            Patch::Set(800),
+            Patch::Set(crate::features::dpi::Value::Active(
+                crate::features::dpi::Reading {
+                    profile: 0,
+                    stage: 1,
+                    axes: [800, 800]
+                }
+            )),
             Some("2.4 GHz"),
             Patch::Set(false)
         )

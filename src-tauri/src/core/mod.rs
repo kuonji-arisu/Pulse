@@ -1,5 +1,7 @@
 pub mod identity;
+pub mod observation;
 pub mod state;
+use crate::features::{Operation, Operations};
 use identity::{Binding, DeviceId, Route};
 use serde::Serialize;
 use state::{Changes, Connection, DeviceUpdate, Samples};
@@ -20,8 +22,8 @@ pub enum Capability {
         charging: ChargingSupport,
     },
     Dpi {
-        read: bool,
-        write: bool,
+        current: bool,
+        operations: Operations,
     },
 }
 
@@ -42,8 +44,8 @@ pub struct Profile {
 pub struct Device {
     pub id: DeviceId,
     pub generation: u64,
-    pub commands_available: bool,
-    pub dpi_revision: u64,
+    pub available: Operations,
+    pub edits: crate::features::EditMarks,
     #[serde(flatten)]
     pub profile: Profile,
     pub samples: Samples,
@@ -65,7 +67,7 @@ pub struct Commit {
     pub changes: Changes,
     connection_changed: bool,
     freshness_restored: bool,
-    dpi_context_changed: bool,
+    context_changed: bool,
 }
 
 impl Commit {
@@ -74,7 +76,7 @@ impl Commit {
     }
 
     pub fn requires_snapshot(&self) -> bool {
-        self.changed() || self.freshness_restored || self.dpi_context_changed
+        self.changed() || self.freshness_restored || self.context_changed
     }
 }
 impl Registry {
@@ -91,8 +93,8 @@ impl Registry {
             device: Device {
                 id,
                 generation: binding.generation,
-                commands_available: false,
-                dpi_revision: 0,
+                available: &[],
+                edits: Default::default(),
                 profile,
                 connection: Connection::Waiting,
                 samples: Samples::default(),
@@ -114,7 +116,7 @@ impl Registry {
             return false;
         }
         s.device.connection = status;
-        s.device.commands_available = false;
+        s.device.available = &[];
         true
     }
     // Use one coherent source per logical device. Prefer a reporting path, then the newest binding.
@@ -133,13 +135,13 @@ impl Registry {
         &self,
         id: &DeviceId,
         generation: u64,
-        command: &crate::command::DeviceCommand,
+        operation: Operation,
     ) -> Option<Binding> {
         let source = self.active(id)?;
         (source.binding.generation == generation
             && source.device.connection == Connection::Reporting
-            && source.device.commands_available
-            && command.supported_by(source.device.profile.capabilities))
+            && source.device.available.contains(&operation)
+            && source.device.profile.supports(operation))
         .then_some(source.binding)
     }
     pub fn accepts_result(&self, binding: Binding) -> bool {
@@ -147,7 +149,7 @@ impl Registry {
             .iter()
             .find(|s| s.binding == binding)
             .is_some_and(|s| {
-                s.device.commands_available
+                !s.device.available.is_empty()
                     && s.device.connection == Connection::Reporting
                     && self
                         .active(&s.device.id)
@@ -157,28 +159,24 @@ impl Registry {
     pub fn commit(&mut self, binding: Binding, u: DeviceUpdate, time: u64) -> Option<Commit> {
         let source = self.sources.iter_mut().find(|s| s.binding == binding)?;
         let d = &mut source.device;
-        let old = (d.samples, d.connection, d.link, d.commands_available);
+        let old = (d.samples, d.connection, d.link, d.available);
         let changes = d.samples.apply(u, time);
         d.connection = Connection::Reporting;
-        if let Some(enabled) = u.commands_available {
-            d.commands_available = enabled;
+        if let Some(enabled) = u.available {
+            d.available = enabled;
         }
         if let Some(link) = u.link {
             d.link = link;
         }
-        let revision = u.dpi_revision.unwrap_or(d.dpi_revision);
-        let dpi_context_changed = revision != d.dpi_revision;
-        d.dpi_revision = revision;
-        if !dpi_context_changed && old == (d.samples, d.connection, d.link, d.commands_available) {
+        let context_changed = d.edits.merge(u.edits);
+        if !context_changed && old == (d.samples, d.connection, d.link, d.available) {
             return None;
         }
         let event = Commit {
-            dpi_context_changed,
+            context_changed,
             id: d.id.clone(),
             changes,
-            connection_changed: old.1 != d.connection
-                || old.2 != d.link
-                || old.3 != d.commands_available,
+            connection_changed: old.1 != d.connection || old.2 != d.link || old.3 != d.available,
             freshness_restored: d
                 .samples
                 .recovered_since(&old.0, d.profile.freshness_seconds),
@@ -197,5 +195,13 @@ impl Registry {
             .collect();
         result.sort_by_key(|d| (d.profile.poll_seconds.is_some(), d.profile.name));
         result
+    }
+}
+
+impl Profile {
+    pub fn supports(&self, operation: Operation) -> bool {
+        self.capabilities.iter().any(
+            |c| matches!(c, Capability::Dpi { operations, .. } if operations.contains(&operation)),
+        )
     }
 }

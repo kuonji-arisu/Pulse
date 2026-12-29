@@ -1,8 +1,8 @@
 //! VT_nrf54L receiver, Windows HID collections. See docs/vt3s-pro-v2.md.
 use crate::{
     command::{CommandError as Error, Guard},
-    dpi::{Action, Reading, Settings, Telemetry},
-    session::Reports,
+    features::dpi::{Action, EditBase, Reading, Settings, Value},
+    features::Observations as Telemetry,
 };
 
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -25,14 +25,19 @@ const Y: u16 = 712;
 const ENABLED: u16 = 662;
 const CURRENT: u16 = 664;
 
-fn exchange(reports: &Reports, packet: &[u8], guard: &Guard) -> Result<[u8; 33]> {
-    reports.send(packet, 33)?;
+fn exchange(
+    send: &impl Fn(&[u8], usize) -> Result<()>,
+    feature: &impl Fn(u8) -> Result<[u8; 33]>,
+    packet: &[u8],
+    guard: &Guard,
+) -> Result<[u8; 33]> {
+    send(packet, 33)?;
     for _ in 0..5 {
         guard.check()?;
         std::thread::sleep(Duration::from_millis(15));
         guard.check()?;
         // On this receiver, the ACK replaces the feature ID.
-        let b = reports.feature::<33>(FEATURE)?;
+        let b = feature(FEATURE)?;
         match b[0] {
             1 => return Ok(b),
             2 => std::thread::sleep(Duration::from_millis(100)),
@@ -55,11 +60,15 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
         let [lo, hi] = address.to_le_bytes();
         (self.0)(&[OUTPUT, RECEIVER, READ, size, lo, hi, 0, 0])
     }
-    fn write(&mut self, address: u16, data: &[u8]) -> Result<()> {
+    fn write(&mut self, address: u16, data: &[u8]) -> Result<bool> {
         let [lo, hi] = address.to_le_bytes();
         let mut packet = vec![OUTPUT, RECEIVER, WRITE, data.len() as u8, lo, hi, 0, 0];
         packet.extend(data);
-        (self.0)(&packet).map(|_| ())
+        match (self.0)(&packet) {
+            Ok(_) => Ok(true),
+            Err(Error::Io | Error::Busy) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
     fn config(&mut self) -> Result<Config> {
         let p = self.read(PROFILE, 1)?[4];
@@ -99,8 +108,10 @@ impl Config {
         let mut hash = DefaultHasher::new();
         self.hash(&mut hash);
         Settings {
-            dpi_revision: 0,
-            revision: format!("{:016x}", hash.finish()),
+            base: EditBase {
+                changed_seq: 0,
+                config_token: format!("{:016x}", hash.finish()),
+            },
             active: self.active,
             stages: self.stages.iter().map(|v| v[0]).collect(),
             split: self.stages[usize::from(self.active)][0]
@@ -135,7 +146,7 @@ impl Stamp {
     fn begin(telemetry: &Telemetry) -> Self {
         Self {
             sequence: telemetry.sequence(),
-            sampled_at: crate::session::timestamp(),
+            sampled_at: crate::core::observation::timestamp(),
         }
     }
 }
@@ -147,26 +158,56 @@ pub struct Readback {
     pub settings: Settings,
     pub error: Option<Error>,
 }
-pub fn execute(reports: &Reports, action: Action, guard: &Guard) -> Result<Readback> {
-    Channel(|packet: &[u8]| exchange(reports, packet, guard)).execute(action, guard)
+pub fn execute(
+    send: impl Fn(&[u8], usize) -> Result<()>,
+    feature: impl Fn(u8) -> Result<[u8; 33]>,
+    action: Action,
+    guard: &Guard,
+    telemetry: &Telemetry,
+) -> Result<Readback> {
+    Channel(|packet: &[u8]| exchange(&send, &feature, packet, guard))
+        .execute(action, guard, telemetry)
 }
 impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
-    fn execute(&mut self, action: Action, guard: &Guard) -> Result<Readback> {
+    fn execute(
+        &mut self,
+        action: Action,
+        guard: &Guard,
+        telemetry: &Telemetry,
+    ) -> Result<Readback> {
+        let mut first = action.base().map(|base| base.changed_seq);
+        let operation = action.operation();
         let mut guarded = Channel(|packet: &[u8]| {
             if packet[2] == WRITE {
-                guard.before_write()?
+                let state = telemetry.lock();
+                if !state.available.contains(&operation) {
+                    return Err(Error::Unavailable);
+                }
+                if first.take().is_some_and(|seq| seq != state.dpi.changed_seq) {
+                    return Err(Error::Conflict);
+                }
+                guard.before_write()?;
             } else {
-                guard.check()?
+                guard.check()?;
             }
             (self.0)(packet)
         });
-        guarded.apply(action, guard.telemetry)
+        guarded.apply(action, telemetry).map_err(|error| {
+            if guard.write_started() {
+                Error::Unconfirmed
+            } else {
+                error
+            }
+        })
     }
     fn check_target(&mut self, config: &Config, stamp: Stamp, telemetry: &Telemetry) -> Result<()> {
         let reading = config.reading();
         if self.read(PROFILE, 1)?[4] != reading.profile
             || self.read(config.base + CURRENT, 1)?[4] != reading.stage
-            || telemetry.lock().conflicts(stamp.sequence, reading)
+            || telemetry
+                .lock()
+                .dpi
+                .conflicts(stamp.sequence, Value::Active(reading))
         {
             return Err(Error::Conflict);
         }
@@ -185,8 +226,8 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
         let current = expected.settings();
         match action {
             Action::Inspect => return Ok(expected.observed(stamp, None)),
-            Action::Set { revision, .. } | Action::Select { revision, .. }
-                if revision != current.revision =>
+            Action::Set { base, .. } | Action::Select { base, .. }
+                if base.config_token != current.base.config_token =>
             {
                 return Ok(expected.observed(stamp, Some(Error::Conflict)))
             }
@@ -200,7 +241,7 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
                 self.check_target(&expected, stamp, telemetry)?;
                 expected.active = index;
                 // An ACK may be lost after a successful write. Verify without retrying.
-                let _ = self.write(expected.base + CURRENT, &[index]);
+                self.write(expected.base + CURRENT, &[index])?;
             }
             Action::Set { value, .. } => {
                 if !(1..=MAX_DPI).contains(&value) {
@@ -222,9 +263,11 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
                         let latest = telemetry.lock();
                         let mut target = expected.reading();
                         target.axes = [value; 2];
-                        if latest.conflicts(stamp.sequence, expected.reading())
-                            && latest.reading != Some(target)
-                            && latest.reading != Some(original)
+                        if latest
+                            .dpi
+                            .conflicts(stamp.sequence, Value::Active(expected.reading()))
+                            && latest.dpi.value != Some(Value::Active(target))
+                            && latest.dpi.value != Some(Value::Active(original))
                         {
                             drop(latest);
                             let mut actual = self.verify(&expected, telemetry)?;
@@ -233,8 +276,8 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
                         }
                     }
                     expected.stages[index][axis] = value;
-                    let ack = self.write(offset + address, &value.to_le_bytes());
-                    if ack.is_err() && axis == 0 && old[1] != value {
+                    let ack = self.write(offset + address, &value.to_le_bytes())?;
+                    if !ack && axis == 0 && old[1] != value {
                         // Confirm X before attempting Y. The last write always uses final verification.
                         let verified = self.verify(&expected, telemetry)?;
                         if verified.error.is_some() {
@@ -249,9 +292,11 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
                 };
                 let ambiguous = {
                     let latest = telemetry.lock();
-                    latest.conflicts(verified.sequence, verified.reading)
-                        && (latest.reading == Some(original)
-                            || latest.reading == Some(intermediate))
+                    latest
+                        .dpi
+                        .conflicts(verified.sequence, Value::Active(verified.reading))
+                        && (latest.dpi.value == Some(Value::Active(original))
+                            || latest.dpi.value == Some(Value::Active(intermediate)))
                 };
                 // Only a delayed pre-edit or X-only report justifies one additional read.
                 if verified.error.is_none() && ambiguous {

@@ -3,7 +3,8 @@ import { computed } from "vue";
 import { usePanelStore } from "../store";
 import PanelPage from "../components/PanelPage.vue";
 import DeviceSummary from "../components/DeviceSummary.vue";
-import DpiControl from "../components/DpiControl.vue";
+import { can } from "../devices";
+import DpiControl from "../features/dpi/DpiControl.vue";
 const props = defineProps<{ id: string }>();
 const store = usePanelStore();
 const status = computed(() =>
@@ -23,11 +24,7 @@ const status = computed(() =>
         此设备的低电量提醒发送失败，请检查系统通知设置。
       </p>
       <DpiControl
-        v-if="
-          status.reporting &&
-          status.device.commandsAvailable &&
-          status.device.capabilities.some((c) => c.kind === 'dpi' && c.write)
-        "
+        v-if="status.reporting && can(status.device, 'inspectStages')"
         :key="status.device.generation"
         :device="status.device"
       />

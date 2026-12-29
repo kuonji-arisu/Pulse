@@ -13,7 +13,7 @@ const report = {
   link: "USB",
   capabilities: [
     { kind: "battery", read: true, charging: "supported" },
-    { kind: "dpi", read: true, write: false },
+    { kind: "dpi", current: true, operations: [] },
   ],
   samples: {
     level: { time: 1000, value: 0 },

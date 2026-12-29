@@ -1,6 +1,6 @@
 //! Windows only wakes discovery on HID interface arrival/removal.
 //! The callback never touches HID, Tauri, or blocking queues.
-use crate::monitor::Event;
+use crate::event::Event;
 use std::{ffi::c_void, sync::mpsc::SyncSender};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 

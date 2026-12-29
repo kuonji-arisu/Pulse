@@ -214,12 +214,12 @@ test("reopening accepts the freshest complete state regardless of arrival order"
   assert.doesNotMatch(await home(), /提醒发送失败|检测设备失败/);
 });
 
-test("only writable mouse details offer explicit DPI reads", async () => {
+test("only inspectable details offer explicit DPI reads", async () => {
   let calls = 0;
   globalThis.testInvoke = async () => {
     calls++;
   };
-  for (const [write, connection, commandsAvailable = true] of [
+  for (const [inspect, connection, availableNow = true] of [
     [false, "reporting"],
     [true, "waiting"],
     [true, "reporting", false],
@@ -232,11 +232,16 @@ test("only writable mouse details offer explicit DPI reads", async () => {
         {
           ...device,
           generation: 8,
-          commandsAvailable,
+          available: availableNow ? ["inspectStages"] : [],
+          edits: { dpi: 1 },
           connection,
           capabilities: [
             ...device.capabilities,
-            { kind: "dpi", read: true, write },
+            {
+              kind: "dpi",
+              current: true,
+              operations: inspect ? ["inspectStages"] : [],
+            },
           ],
         },
       ],
@@ -244,7 +249,7 @@ test("only writable mouse details offer explicit DPI reads", async () => {
     assert.doesNotMatch(await home(), /读取档位/);
     assert.equal(
       (await details()).includes("读取档位"),
-      write && commandsAvailable && connection === "reporting",
+      inspect && availableNow && connection === "reporting",
     );
   }
   assert.equal(calls, 0);

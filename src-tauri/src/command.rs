@@ -1,9 +1,7 @@
 //! Shared command transport. Only the adapter interprets device-specific parameters.
 use crate::{
-    core::{identity::DeviceId, state::DeviceUpdate, Capability},
-    dpi,
-    monitor::Event,
-    State,
+    core::state::DeviceUpdate,
+    features::{dpi, Evidence},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,15 +22,34 @@ use tokio::sync::oneshot;
 )]
 pub enum DeviceCommand {
     Dpi(dpi::Action),
+    #[cfg(test)]
+    SetLight(u8),
 }
 
 impl DeviceCommand {
-    pub fn supported_by(&self, capabilities: &[Capability]) -> bool {
+    pub fn operation(&self) -> crate::features::Operation {
         match self {
-            Self::Dpi(_) => capabilities.contains(&Capability::Dpi {
-                read: true,
-                write: true,
-            }),
+            Self::Dpi(action) => action.operation(),
+            #[cfg(test)]
+            Self::SetLight(_) => crate::features::Operation::SetLight,
+        }
+    }
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Dpi(action) => action.valid(),
+            #[cfg(test)]
+            Self::SetLight(v) => *v <= 100,
+        }
+    }
+    pub fn check(&self, state: &Evidence) -> Result<(), CommandError> {
+        if !state.available.contains(&self.operation()) {
+            return Err(CommandError::Unavailable);
+        }
+        match self {
+            Self::Dpi(action) if !action.matches(state.dpi.changed_seq) => {
+                Err(CommandError::Conflict)
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -40,6 +57,8 @@ impl DeviceCommand {
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum Response {
     Dpi(dpi::Settings),
+    #[cfg(test)]
+    Light(u8),
 }
 
 #[derive(Debug, Copy, Clone, Serialize, PartialEq, Eq)]
@@ -75,7 +94,6 @@ impl From<CommandError> for Outcome {
     }
 }
 
-pub type Handler = fn(&hidapi::HidApi, &hidapi::DeviceInfo, DeviceCommand, &Guard) -> Outcome;
 pub type Sender = oneshot::Sender<Reply>;
 pub struct Request {
     pub command: DeviceCommand,
@@ -99,18 +117,18 @@ impl Request {
 }
 
 pub struct Guard<'a> {
-    pub telemetry: &'a dpi::Telemetry,
     pub lease: Weak<()>,
     pub deadline: Instant,
     pub started: &'a AtomicBool,
     pub caller: &'a Sender,
 }
 impl Guard<'_> {
+    pub fn write_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
     pub fn check(&self) -> Result<(), CommandError> {
         // Closing the UI does not interrupt an edit between two axis writes.
-        if self.lease.upgrade().is_none()
-            || (self.caller.is_closed() && !self.started.load(Ordering::Acquire))
-        {
+        if self.lease.upgrade().is_none() || (self.caller.is_closed() && !self.write_started()) {
             return Err(CommandError::Unavailable);
         }
         if Instant::now() >= self.deadline {
@@ -125,29 +143,26 @@ impl Guard<'_> {
     }
 }
 
-#[tauri::command]
-pub async fn device_command(
-    state: tauri::State<'_, State>,
-    id: String,
-    generation: u64,
-    command: DeviceCommand,
-) -> Reply {
-    use std::sync::mpsc::TrySendError;
-    let (request, rx) = Request::new(command);
-    let deadline = request.deadline;
-    let started = request.started.clone();
-    state
-        .tx
-        .try_send(Event::Command(DeviceId(id), generation, request))
-        .map_err(|e| match e {
-            TrySendError::Full(_) => CommandError::Busy,
-            TrySendError::Disconnected(_) => CommandError::Unavailable,
-        })?;
-    match tokio::time::timeout_at(deadline.into(), rx).await {
-        Ok(Ok(result)) => result,
-        _ if started.load(Ordering::Acquire) => Err(CommandError::Unconfirmed),
-        Err(_) => Err(CommandError::Timeout),
-        _ => Err(CommandError::Unavailable),
+impl Outcome {
+    pub fn reconcile(mut self, latest: &mut Evidence, wrote: bool) -> Self {
+        if let Some(update) = self.observation.as_mut() {
+            if let crate::core::state::Patch::Set(value) = update.dpi {
+                if latest.dpi.conflicts(self.sequence, value) {
+                    return if wrote {
+                        CommandError::Unconfirmed
+                    } else {
+                        CommandError::Conflict
+                    }
+                    .into();
+                }
+                self.sampled_at = self.sampled_at.max(latest.dpi.time);
+            }
+            update.accept(latest, self.sampled_at);
+            if let Ok(Response::Dpi(settings)) = &mut self.reply {
+                settings.base.changed_seq = latest.dpi.changed_seq;
+            }
+        }
+        self
     }
 }
 
@@ -157,7 +172,7 @@ mod tests {
     #[test]
     fn ipc_contract() {
         let command: DeviceCommand = serde_json::from_str(
-            r#"{"kind":"dpi","action":{"kind":"select","revision":"abc","index":2}}"#,
+            r#"{"kind":"dpi","action":{"kind":"select","base":{"changedSeq":1,"configToken":"abc"},"index":2}}"#,
         )
         .unwrap();
         assert!(matches!(
@@ -165,7 +180,7 @@ mod tests {
             DeviceCommand::Dpi(dpi::Action::Select { index: 2, .. })
         ));
         assert!(serde_json::from_str::<DeviceCommand>(
-            r#"{"kind":"dpi","action":{"kind":"set","revision":"abc","value":800,"address":9}}"#
+            r#"{"kind":"dpi","action":{"kind":"set","base":{"changedSeq":1,"configToken":"abc"},"value":800,"address":9}}"#
         )
         .is_err());
         assert_eq!(
@@ -174,11 +189,41 @@ mod tests {
         );
     }
     #[test]
+    fn readback_and_snapshot_share_the_edit_base() {
+        use crate::core::state::Patch;
+        let mut evidence = Evidence::default();
+        DeviceUpdate::default().accept(&mut evidence, 10);
+        let result = Outcome {
+            sequence: 1,
+            sampled_at: 11,
+            observation: Some(DeviceUpdate {
+                dpi: Patch::Set(800.into()),
+                ..Default::default()
+            }),
+            reply: Ok(Response::Dpi(dpi::Settings {
+                base: dpi::EditBase {
+                    changed_seq: 0,
+                    config_token: "opaque".into(),
+                },
+                active: 0,
+                stages: vec![800],
+                split: false,
+                max: 1600,
+            })),
+        }
+        .reconcile(&mut evidence, false);
+        let payload = serde_json::to_value(result.reply.unwrap()).unwrap();
+        assert_eq!(
+            payload["data"]["base"],
+            serde_json::json!({"changedSeq":2,"configToken":"opaque"})
+        );
+        assert_eq!(result.observation.unwrap().edits.dpi, Some(2));
+    }
+    #[test]
     fn deadline_and_disconnect_stop_new_writes_even_after_an_edit_started() {
         let lease = Arc::new(());
         let (request, rx) = Request::new(DeviceCommand::Dpi(dpi::Action::Inspect));
         let mut guard = Guard {
-            telemetry: &Default::default(),
             lease: Arc::downgrade(&lease),
             caller: &request.reply,
             started: &request.started,
@@ -198,7 +243,6 @@ mod tests {
         let lease = Arc::new(());
         let (request, rx) = Request::new(DeviceCommand::Dpi(dpi::Action::Inspect));
         let guard = Guard {
-            telemetry: &Default::default(),
             lease: Arc::downgrade(&lease),
             caller: &request.reply,
             started: &request.started,

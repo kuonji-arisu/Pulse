@@ -1,6 +1,6 @@
 //! ADR 001. Synthetic routes never open hardware. Report fixtures are from the original parser tests.
 use crate::{
-    adapters::{g87_v2, vt3s_pro_v2::ADAPTER as MOUSE, Mode},
+    adapters::{g87_v2, vt3s_pro_v2::ADAPTER as MOUSE},
     alerts::Alerts,
     core::{
         identity::{EndpointId, Route},
@@ -35,7 +35,7 @@ fn battery(n: u8, c: bool) -> DeviceUpdate {
 }
 fn dpi(n: u16) -> DeviceUpdate {
     DeviceUpdate {
-        dpi: Set(n),
+        dpi: Set(crate::features::dpi::Value::Scalar(n)),
         ..Default::default()
     }
 }
@@ -89,7 +89,7 @@ fn t03_explicit_invalidation() {
     let mut s = Samples::default();
     s.apply(
         DeviceUpdate {
-            dpi: Set(800),
+            dpi: Set(crate::features::dpi::Value::Scalar(800)),
             ..battery(42, true)
         },
         1,
@@ -240,8 +240,8 @@ fn t10_capability_before_first_sample() {
     r.bind(route(b"a"), MOUSE.profile(), None);
     let d = &r.snapshot()[0];
     assert!(d.profile.capabilities.contains(&Capability::Dpi {
-        read: true,
-        write: false
+        current: true,
+        operations: &[]
     }));
     assert_eq!(d.connection, Connection::Waiting);
     assert!(d.samples.dpi.is_none());
@@ -262,7 +262,7 @@ fn t11_dpi_never_refreshes_battery() {
 fn t12_protocol_replay() {
     let mut r = Registry::default();
     let mouse = r.bind(route(b"a"), MOUSE.profile(), None);
-    let Mode::Stream(parse) = MOUSE.mode else {
+    let Some(parse) = MOUSE.acquisition.stream else {
         panic!()
     };
     let report = [
@@ -280,16 +280,10 @@ fn t12_protocol_replay() {
     );
     for (pid, interval, link) in [(0x2015, 30, "USB"), (0x3033, 180, "2.4 GHz")] {
         let adapter = g87_v2::profile(pid).unwrap();
-        let Mode::Poll {
-            seconds,
-            request,
-            parse,
-        } = adapter.mode
-        else {
-            panic!()
-        };
-        assert_eq!(seconds, interval);
-        assert_eq!(&request()[..6], &[0, 85, 5, 0, 56, 56]);
+        let q = adapter.acquisition.query.unwrap();
+        let parse = q.parse;
+        assert_eq!(adapter.acquisition.policy.interval, Some(interval));
+        assert_eq!(&q.request[..6], &[0, 85, 5, 0, 56, 56]);
         let mut reply = [0; 64];
         reply[..5].copy_from_slice(&[170, 5, 0, 28, 56]);
         reply[40] = 228;
@@ -591,8 +585,8 @@ fn dpi_commands_require_the_current_writable_binding() {
     let mut r = Registry::default();
     let adapter = crate::adapters::vt3s_pro_v2::WIRELESS;
     let profile = adapter.profile();
-    let command = crate::command::DeviceCommand::Dpi(crate::dpi::Action::Inspect);
-    let Mode::Stream(parse) = adapter.mode else {
+    let command = crate::command::DeviceCommand::Dpi(crate::features::dpi::Action::Inspect);
+    let Some(parse) = adapter.acquisition.stream else {
         panic!()
     };
     let mut report = [0; 19];
@@ -600,29 +594,41 @@ fn dpi_commands_require_the_current_writable_binding() {
     let path = route(b"receiver");
     let first = r.bind(path, profile, None);
     let id = r.snapshot()[0].id.clone();
-    assert_eq!(r.command_target(&id, first.generation, &command), None);
+    assert_eq!(
+        r.command_target(&id, first.generation, command.operation()),
+        None
+    );
     r.commit(first, parse(&report).unwrap(), 1);
     assert_eq!(
-        r.command_target(&id, first.generation, &command),
+        r.command_target(&id, first.generation, command.operation()),
         Some(first)
     );
     assert_eq!(
-        serde_json::to_value(&r.snapshot()[0]).unwrap()["commandsAvailable"],
-        true
+        serde_json::to_value(&r.snapshot()[0]).unwrap()["available"][0],
+        "inspectStages"
     );
     for link in [1, 2, 15] {
         report[1] = link;
         r.commit(first, parse(&report).unwrap(), 2);
         assert!(!r.accepts_result(first));
-        assert_eq!(r.command_target(&id, first.generation, &command), None);
+        assert_eq!(
+            r.command_target(&id, first.generation, command.operation()),
+            None
+        );
     }
     report[1] = 0;
     let next = r.bind(path, profile, None);
     r.commit(next, parse(&report).unwrap(), 2);
-    assert_eq!(r.command_target(&id, first.generation, &command), None);
+    assert_eq!(
+        r.command_target(&id, first.generation, command.operation()),
+        None
+    );
     let cable = r.bind(path, MOUSE.profile(), None);
     r.commit(cable, parse(&report).unwrap(), 3);
-    assert_eq!(r.command_target(&id, cable.generation, &command), None);
+    assert_eq!(
+        r.command_target(&id, cable.generation, command.operation()),
+        None
+    );
 }
 
 #[test]
@@ -630,7 +636,7 @@ fn dpi_commands_require_the_current_writable_binding() {
 fn receiver_dpi_readback() {
     use crate::{
         command::{DeviceCommand, Request, Response},
-        dpi,
+        features::dpi,
         monitor::Event,
         session::Session,
     };
@@ -648,6 +654,24 @@ fn receiver_dpi_readback() {
     let binding = Registry::default().bind(route(info.path().to_bytes()), adapter.profile(), None);
     let (tx, rx) = mpsc::sync_channel(16);
     let s = Session::start(api.clone(), info, adapter, binding, tx, None);
+    let until = std::time::Instant::now() + Duration::from_secs(35);
+    loop {
+        let event = rx
+            .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+            .unwrap();
+        if let Event::Sample(_, u, _) = event {
+            if u.available
+                .unwrap_or_default()
+                .contains(&crate::features::Operation::InspectStages)
+            {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "no eligible radio report"
+        );
+    }
     let (request, _rx) = Request::new(DeviceCommand::Dpi(dpi::Action::Inspect));
     s.dispatch(request);
     loop {
@@ -655,7 +679,9 @@ fn receiver_dpi_readback() {
             rx.recv_timeout(Duration::from_secs(10)).unwrap()
         {
             assert_eq!(source, binding);
-            let Response::Dpi(config) = outcome.reply.unwrap();
+            let Response::Dpi(config) = outcome.reply.unwrap() else {
+                panic!("expected DPI")
+            };
             println!("DPI settings: {config:?}");
             assert!(usize::from(config.active) < config.stages.len());
             break;
@@ -668,29 +694,33 @@ fn receiver_dpi_readback() {
 fn context_only_change_publishes_even_in_the_same_second() {
     let mut r = Registry::default();
     let mouse = r.bind(route(b"mouse"), MOUSE.profile(), None);
-    let mut latest = crate::dpi::Latest::default();
-    let reading = crate::dpi::Reading {
+    let mut latest = crate::features::Evidence::default();
+    let reading = crate::features::dpi::Reading {
         profile: 0,
         stage: 1,
         axes: [800, 800],
     };
-    let mut observe = |reading| DeviceUpdate {
-        dpi_revision: Some(latest.record(reading)),
-        ..dpi(800)
+    let mut observe = |reading| {
+        let mut u = DeviceUpdate {
+            dpi: Set(crate::features::dpi::Value::Active(reading)),
+            ..Default::default()
+        };
+        u.accept(&mut latest, 100);
+        u
     };
     r.commit(mouse, observe(reading), 100).unwrap();
     assert!(r.commit(mouse, observe(reading), 100).is_none());
     for next in [
-        crate::dpi::Reading {
+        crate::features::dpi::Reading {
             stage: 0,
             ..reading
         },
-        crate::dpi::Reading {
+        crate::features::dpi::Reading {
             stage: 0,
             axes: [800, 400],
             ..reading
         },
-        crate::dpi::Reading {
+        crate::features::dpi::Reading {
             stage: 0,
             axes: [800, 400],
             profile: 1,
@@ -701,6 +731,203 @@ fn context_only_change_publishes_even_in_the_same_second() {
         assert!(commit.requires_snapshot());
     }
     let d = &r.snapshot()[0];
-    assert_eq!(d.dpi_revision, 4);
+    assert_eq!(d.edits.dpi, Some(5));
     assert_eq!(d.samples.dpi.unwrap().value, 800);
+}
+
+use crate::{command::Outcome, features::dpi::Value, features::Evidence};
+fn record(state: &mut Evidence, r: crate::features::dpi::Reading) -> u64 {
+    let mut u = DeviceUpdate {
+        dpi: Set(Value::Active(r)),
+        ..Default::default()
+    };
+    u.accept(state, 100);
+    state.dpi.changed_seq
+}
+#[test]
+fn stream_and_command_observations_are_ordered_by_dpi_context() {
+    use crate::{command::CommandError::*, features::dpi::Reading};
+    let original = Reading {
+        profile: 0,
+        stage: 1,
+        axes: [800, 800],
+    };
+    let mut latest = Evidence::default();
+    record(&mut latest, original);
+    let sequence = latest.clock.position();
+    let completion = |reading| Outcome {
+        sequence,
+        sampled_at: 100,
+        observation: Some(DeviceUpdate {
+            dpi: Set(Value::Active(reading)),
+            ..Default::default()
+        }),
+        reply: Err(Invalid),
+    };
+    let revision = latest.dpi.changed_seq;
+    assert_eq!(record(&mut latest, original), revision);
+    assert_eq!(latest.clock.position(), sequence + 1);
+    for new in [
+        Reading {
+            stage: 0,
+            axes: [400; 2],
+            ..original
+        },
+        Reading {
+            stage: 2,
+            ..original
+        },
+        Reading {
+            profile: 1,
+            ..original
+        },
+    ] {
+        record(&mut latest, new);
+        let stale = completion(original).reconcile(&mut latest, false);
+        assert_eq!(stale.reply.unwrap_err(), Conflict);
+        assert!(stale.observation.is_none());
+        assert_eq!(latest.dpi.value, Some(Value::Active(new)));
+        assert_eq!(
+            completion(original)
+                .reconcile(&mut latest, true)
+                .reply
+                .unwrap_err(),
+            Unconfirmed
+        );
+        assert!(completion(new)
+            .reconcile(&mut latest, true)
+            .observation
+            .is_some());
+    }
+}
+
+#[test]
+fn returning_to_original_stage_without_an_intermediate_report_rejects_stale_success() {
+    use crate::features::dpi::Reading;
+    let original = Reading {
+        profile: 0,
+        stage: 1,
+        axes: [800; 2],
+    };
+    let target = Reading {
+        stage: 0,
+        axes: [400; 2],
+        ..original
+    };
+    let mut latest = Evidence::default();
+    record(&mut latest, original);
+    let sequence = latest.clock.position();
+    record(&mut latest, original);
+    let outcome = Outcome {
+        sequence,
+        sampled_at: 101,
+        observation: Some(DeviceUpdate {
+            dpi: Set(Value::Active(target)),
+            ..Default::default()
+        }),
+        reply: Ok(crate::command::Response::Dpi(
+            crate::features::dpi::Settings {
+                base: crate::features::dpi::EditBase {
+                    changed_seq: 0,
+                    config_token: String::new(),
+                },
+                active: 0,
+                stages: vec![400, 800],
+                split: false,
+                max: 60000,
+            },
+        )),
+    };
+    let result = outcome.reconcile(&mut latest, true);
+    assert_eq!(
+        result.reply.unwrap_err(),
+        crate::command::CommandError::Unconfirmed
+    );
+    assert!(result.observation.is_none());
+    assert_eq!(latest.dpi.value, Some(Value::Active(original)));
+}
+
+#[test]
+fn scalar_and_inspect_only_permissions_are_independent() {
+    use crate::features::{Evidence, Operation::*};
+    let mut registry = Registry::default();
+    let binding = registry.bind(
+        route(b"scalar"),
+        Profile {
+            capabilities: &[Capability::Dpi {
+                current: true,
+                operations: &[InspectStages],
+            }],
+            ..MOUSE.profile()
+        },
+        None,
+    );
+    let mut state = Evidence::default();
+    let mut update = dpi(800);
+    update.available = Some(crate::features::dpi::EDITABLE);
+    update.accept(&mut state, 10);
+    registry.commit(binding, update, 10);
+    let d = &registry.snapshot()[0];
+    assert_eq!(d.samples.dpi.unwrap().value, 800);
+    assert_eq!(serde_json::to_value(d).unwrap()["edits"]["dpi"], 1);
+    assert_eq!(
+        registry.command_target(&d.id, binding.generation, InspectStages),
+        Some(binding)
+    );
+    for op in [SelectStage, SetDpi] {
+        assert_eq!(registry.command_target(&d.id, binding.generation, op), None);
+    }
+    let mut other = Evidence::default();
+    dpi(400).accept(&mut other, 11);
+    dpi(800).accept(&mut state, 12);
+    assert_eq!(
+        (
+            state.dpi.seen_seq,
+            state.dpi.changed_seq,
+            other.dpi.seen_seq
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(other.dpi.value, Some(400.into()));
+}
+
+#[test]
+fn another_model_reuses_query_protocol_with_interleaved_reports() {
+    let keyboard = g87_v2::profile(0x3033).unwrap();
+    let model = crate::adapters::Adapter {
+        model: "another",
+        name: "Another",
+        ..keyboard
+    };
+    let mut plan = model.acquisition;
+    plan.stream = Some(|packet| (packet == [1, 2]).then(|| level(35)));
+    let mut packets = vec![vec![1, 2], vec![0], vec![0; 64]];
+    packets[2][..5].copy_from_slice(&[170, 5, 0, 28, 56]);
+    packets[2][40] = 228;
+    let mut packets = packets.into_iter();
+    let mut levels = vec![];
+    let reply = plan
+        .exchange(
+            |bytes| {
+                assert_eq!(bytes, crate::protocols::glw::request());
+                Some(bytes.len())
+            },
+            |buf, _| {
+                let p = packets.next()?;
+                buf[..p.len()].copy_from_slice(&p);
+                Some(p.len())
+            },
+            |u| {
+                levels.push(u.level);
+                true
+            },
+        )
+        .unwrap();
+    levels.push(reply.level);
+    assert_eq!(levels, [Set(35), Set(100)]);
+    assert_eq!(model.profile().poll_seconds, Some(180));
+    assert_eq!(
+        model.profile().capabilities,
+        keyboard.profile().capabilities
+    );
 }

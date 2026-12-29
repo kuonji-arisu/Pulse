@@ -1,9 +1,9 @@
+pub use crate::event::Event;
 use crate::{
-    adapters::{identify, Mode},
+    adapters::identify,
     command::{self, CommandError},
     core::{
         identity::{Binding, DeviceId, EndpointId, Route},
-        state::{Connection, DeviceUpdate},
         Commit, Device, Registry,
     },
     hotplug::Watch,
@@ -19,24 +19,6 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-pub enum Event {
-    Command(DeviceId, u64, command::Request),
-    Completed(
-        Binding,
-        std::sync::Weak<()>,
-        command::Outcome,
-        command::Sender,
-        bool,
-    ),
-    Acknowledge(u64),
-    Topology,
-    PreferencesChanged,
-    Removed(String, Instant),
-    Refresh(tokio::sync::oneshot::Sender<bool>),
-    Sample(Binding, DeviceUpdate, u64),
-    Status(Binding, Connection),
-}
-
 #[derive(Default)]
 struct Monitor {
     registry: Registry,
@@ -85,7 +67,7 @@ impl Monitor {
     fn dispatch(&self, id: &DeviceId, generation: u64, request: command::Request) {
         let session = self
             .registry
-            .command_target(id, generation, &request.command)
+            .command_target(id, generation, request.command.operation())
             .and_then(|binding| {
                 self.sessions
                     .get(&binding.route.endpoint)
@@ -95,6 +77,10 @@ impl Monitor {
             let _ = request.reply.send(Err(CommandError::Unavailable));
             return;
         };
+        if !request.command.valid() {
+            let _ = request.reply.send(Err(CommandError::Invalid));
+            return;
+        }
         session.dispatch(request);
     }
     fn revoke(&mut self, binding: Binding) {
@@ -135,7 +121,10 @@ impl Monitor {
         }
         for (endpoint, adapter, info) in targets {
             if let Some(session) = self.sessions.get(&endpoint) {
-                if manual && matches!(adapter.mode, Mode::Poll { .. }) {
+                if manual
+                    && adapter.acquisition.policy.on_refresh
+                    && adapter.acquisition.query.is_some()
+                {
                     let _ = session.wake.try_send(());
                 }
                 continue;
@@ -235,7 +224,7 @@ pub fn run(
             }
 
             Ok(Event::Sample(binding, update, time)) => {
-                if update.commands_available == Some(false) {
+                if update.available == Some(&[]) {
                     monitor.revoke(binding)
                 }
                 let Some(commit) = monitor.registry.commit(binding, update, time) else {
@@ -302,9 +291,10 @@ fn retired_write_retains_warning_without_touching_replacement() {
     let (_, reply) = m.complete(old, false, CommandError::Unavailable.into(), false);
     assert_eq!(reply.unwrap_err(), CommandError::Unavailable);
     assert_eq!(m.warnings.pending, None);
+    use crate::core::state::DeviceUpdate;
     let outcome = command::Outcome {
         observation: Some(DeviceUpdate {
-            dpi: crate::core::state::Patch::Set(810),
+            dpi: crate::core::state::Patch::Set(crate::features::dpi::Value::Scalar(810)),
             ..Default::default()
         }),
         ..CommandError::Unconfirmed.into()

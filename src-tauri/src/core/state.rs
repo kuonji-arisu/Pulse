@@ -1,3 +1,4 @@
+use crate::features::{dpi, EditMarks};
 use serde::Serialize;
 
 #[derive(Debug, Copy, Clone, PartialEq, Serialize)]
@@ -23,6 +24,13 @@ pub enum Change {
     Invalidated,
 }
 impl<T: Copy + PartialEq> Patch<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> Patch<U> {
+        match self {
+            Self::Omitted => Patch::Omitted,
+            Self::Set(v) => Patch::Set(f(v)),
+            Self::Clear => Patch::Clear,
+        }
+    }
     fn apply(self, target: &mut Option<Sample<T>>, time: u64) -> Change {
         match self {
             Self::Omitted => Change::Unchanged,
@@ -44,12 +52,11 @@ impl<T: Copy + PartialEq> Patch<T> {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct DeviceUpdate {
-    pub commands_available: Option<bool>,
+    pub available: Option<crate::features::Operations>,
     pub level: Patch<u8>,
     pub charging: Patch<bool>,
-    pub dpi: Patch<u16>,
-    pub dpi_revision: Option<u64>,
-    pub dpi_reading: Option<crate::dpi::Reading>,
+    pub dpi: Patch<dpi::Value>,
+    pub edits: EditMarks,
     pub polling_rate: Patch<u16>,
     pub link: Option<&'static str>,
 }
@@ -86,7 +93,7 @@ impl Samples {
         Changes {
             level: u.level.apply(&mut self.level, time),
             charging: u.charging.apply(&mut self.charging, time),
-            dpi: u.dpi.apply(&mut self.dpi, time),
+            dpi: u.dpi.map(dpi::Value::summary).apply(&mut self.dpi, time),
             polling_rate: u.polling_rate.apply(&mut self.polling_rate, time),
         }
     }
@@ -106,5 +113,22 @@ pub enum Connection {
 impl<T> From<Option<T>> for Patch<T> {
     fn from(value: Option<T>) -> Self {
         value.map_or(Self::Clear, Self::Set)
+    }
+}
+
+impl DeviceUpdate {
+    pub fn accept(&mut self, evidence: &mut crate::features::Evidence, time: u64) {
+        let seq = evidence.clock.advance();
+        if let Some(operations) = self.available {
+            evidence.available = operations;
+        }
+        if self.dpi != Patch::Omitted {
+            let value = match self.dpi {
+                Patch::Set(v) => Some(v),
+                _ => None,
+            };
+            evidence.dpi.record(seq, value, time);
+            self.edits.dpi = Some(evidence.dpi.changed_seq);
+        }
     }
 }

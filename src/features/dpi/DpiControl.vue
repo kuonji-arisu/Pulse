@@ -1,13 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import {
-  describeError,
-  dpi,
-  type DpiAction,
-  type DpiSettings,
-} from "../bridge";
-import type { Device } from "../devices";
+import { dpiError, dpi, type DpiAction, type DpiSettings } from "./api";
+import { can, type Device } from "../../devices";
 const props = defineProps<{ device: Device }>();
+const select = computed(() => can(props.device, "selectStage"));
+const set = computed(() => can(props.device, "setDpi"));
 const config = ref<DpiSettings>();
 const value = ref<number | string>("");
 const index = ref(0);
@@ -19,12 +16,14 @@ const canApply = computed(() => {
   return (
     c &&
     !busy.value &&
-    (switching.value ||
-      (typeof value.value === "number" &&
+    (switching.value
+      ? select.value
+      : set.value &&
+        typeof value.value === "number" &&
         Number.isInteger(value.value) &&
         value.value >= 1 &&
         value.value <= c.max &&
-        (value.value !== c.stages[c.active] || c.split)))
+        (value.value !== c.stages[c.active] || c.split))
   );
 });
 function invalidate() {
@@ -32,9 +31,13 @@ function invalidate() {
   message.value = "DPI 已变化，请重新读取档位。";
 }
 watch(
-  () => props.device.dpiRevision,
+  () => props.device.edits.dpi,
   (revision) => {
-    if (!busy.value && config.value && revision > config.value.dpiRevision)
+    if (
+      !busy.value &&
+      config.value &&
+      (revision === null || revision > config.value.base.changedSeq)
+    )
       invalidate();
   },
 );
@@ -44,7 +47,7 @@ async function run(action: DpiAction) {
   message.value = "";
   try {
     const c = await dpi(props.device.id, props.device.generation, action);
-    if (props.device.dpiRevision > c.dpiRevision) {
+    if ((props.device.edits.dpi ?? 0) > c.base.changedSeq) {
       invalidate();
       return;
     }
@@ -54,7 +57,7 @@ async function run(action: DpiAction) {
     if (action.kind !== "inspect") message.value = "已应用";
   } catch (error) {
     config.value = undefined;
-    message.value = describeError(error, "无法确认当前 DPI，请重新读取。");
+    message.value = dpiError(error);
   } finally {
     busy.value = false;
   }
@@ -64,8 +67,8 @@ function apply() {
   if (!c || !canApply.value) return;
   void run(
     switching.value
-      ? { kind: "select", index: index.value, revision: c.revision }
-      : { kind: "set", value: Number(value.value), revision: c.revision },
+      ? { kind: "select", index: index.value, base: c.base }
+      : { kind: "set", value: Number(value.value), base: c.base },
   );
 }
 </script>
@@ -83,7 +86,11 @@ function apply() {
       </button>
     </div>
     <div v-if="config" class="row controls">
+      <span v-if="!select" class="caption">{{
+        config.stages.join(" · ")
+      }}</span>
       <select
+        v-else
         aria-label="DPI 档位"
         v-model="index"
         :disabled="busy"
@@ -94,7 +101,7 @@ function apply() {
         </option>
       </select>
       <input
-        v-if="!switching"
+        v-if="!switching && set"
         aria-label="当前档位 DPI"
         type="number"
         min="1"
@@ -104,11 +111,11 @@ function apply() {
         @input="message = ''"
         :disabled="busy"
       />
-      <button class="apply" :disabled="!canApply">
+      <button v-if="select || set" class="apply" :disabled="!canApply">
         {{ switching ? "切换档位" : "应用" }}
       </button>
     </div>
-    <p v-if="config?.split && !switching" class="caption">
+    <p v-if="config?.split && set && !switching" class="caption">
       当前两轴灵敏度不同，应用后将统一为输入值。
     </p>
     <p v-if="message" class="caption" role="status">{{ message }}</p>

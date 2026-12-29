@@ -5,6 +5,11 @@ use crate::{
     core::state::Patch,
 };
 
+fn connected() -> Telemetry {
+    let t = Telemetry::default();
+    t.lock().available = crate::features::dpi::EDITABLE;
+    t
+}
 fn mock(
     writes: &mut Vec<Vec<u8>>,
     fail_y: bool,
@@ -44,15 +49,16 @@ fn run(channel: &mut Channel<impl FnMut(&[u8]) -> Result<[u8; 33]>>, action: Act
     let lease = Arc::new(());
     let (request, _rx) = Request::new(DeviceCommand::Dpi(action));
     let guard = Guard {
-        telemetry: &Default::default(),
         lease: Arc::downgrade(&lease),
         deadline: request.deadline,
         started: &request.started,
         caller: &request.reply,
     };
-    let DeviceCommand::Dpi(action) = request.command;
+    let DeviceCommand::Dpi(action) = request.command else {
+        panic!("expected DPI")
+    };
     channel
-        .execute(action, &guard)
+        .execute(action, &guard, &connected())
         .map(observed)
         .unwrap_or_else(Outcome::from)
 }
@@ -60,28 +66,34 @@ fn run(channel: &mut Channel<impl FnMut(&[u8]) -> Result<[u8; 33]>>, action: Act
 fn edit_current_pair_and_select_existing_stage() {
     let mut writes = vec![];
     let mut channel = mock(&mut writes, false);
-    let Response::Dpi(original) = run(&mut channel, Action::Inspect).reply.unwrap();
+    let Response::Dpi(original) = run(&mut channel, Action::Inspect).reply.unwrap() else {
+        panic!("expected DPI")
+    };
     assert_eq!(original.stages, [400, 800]);
     let Response::Dpi(changed) = run(
         &mut channel,
         Action::Set {
-            revision: original.revision,
+            base: original.base,
             value: 1600,
         },
     )
     .reply
-    .unwrap();
+    .unwrap() else {
+        panic!("expected DPI")
+    };
     assert_eq!(changed.stages, [400, 1600]);
     assert!(!changed.split);
     let Response::Dpi(selected) = run(
         &mut channel,
         Action::Select {
-            revision: changed.revision,
+            base: changed.base,
             index: 0,
         },
     )
     .reply
-    .unwrap();
+    .unwrap() else {
+        panic!("expected DPI")
+    };
     assert_eq!(selected.active, 0);
     drop(channel);
     assert_eq!(
@@ -97,13 +109,13 @@ fn edit_current_pair_and_select_existing_stage() {
 fn stale_invalid_and_unchanged_commands_never_write() {
     let mut writes = vec![];
     let mut channel = mock(&mut writes, false);
-    let revision = channel.config().unwrap().settings().revision;
+    let base = channel.config().unwrap().settings().base;
     for value in [0, 60001] {
         assert_eq!(
             run(
                 &mut channel,
                 Action::Set {
-                    revision: revision.clone(),
+                    base: base.clone(),
                     value
                 }
             )
@@ -116,7 +128,7 @@ fn stale_invalid_and_unchanged_commands_never_write() {
         run(
             &mut channel,
             Action::Select {
-                revision: revision.clone(),
+                base: base.clone(),
                 index: 2
             }
         )
@@ -128,7 +140,10 @@ fn stale_invalid_and_unchanged_commands_never_write() {
         run(
             &mut channel,
             Action::Select {
-                revision: "stale".into(),
+                base: EditBase {
+                    changed_seq: 0,
+                    config_token: "stale".into()
+                },
                 index: 0
             }
         )
@@ -136,15 +151,9 @@ fn stale_invalid_and_unchanged_commands_never_write() {
         .unwrap_err(),
         Error::Conflict
     );
-    run(
-        &mut channel,
-        Action::Set {
-            revision,
-            value: 800,
-        },
-    )
-    .reply
-    .unwrap();
+    run(&mut channel, Action::Set { base, value: 800 })
+        .reply
+        .unwrap();
     drop(channel);
     assert!(writes.is_empty());
 }
@@ -152,17 +161,18 @@ fn stale_invalid_and_unchanged_commands_never_write() {
 fn partial_write_reports_failure_and_observed_dpi() {
     let mut writes = vec![];
     let mut channel = mock(&mut writes, true);
-    let revision = channel.config().unwrap().settings().revision;
-    let outcome = run(
-        &mut channel,
-        Action::Set {
-            revision,
-            value: 810,
-        },
-    );
+    let base = channel.config().unwrap().settings().base;
+    let outcome = run(&mut channel, Action::Set { base, value: 810 });
     assert_eq!(outcome.reply.unwrap_err(), Error::Unconfirmed);
     let update = outcome.observation.unwrap();
-    assert_eq!(update.dpi, Patch::Set(810));
+    assert_eq!(
+        update.dpi,
+        Patch::Set(Value::Active(Reading {
+            profile: 1,
+            stage: 1,
+            axes: [810, 800]
+        }))
+    );
     assert_eq!(update.level, Patch::Omitted);
     assert!(channel.config().unwrap().settings().split);
 }
@@ -170,11 +180,10 @@ fn partial_write_reports_failure_and_observed_dpi() {
 fn retirement_between_axis_writes_stops_io() {
     let mut writes = vec![];
     let mut device = mock(&mut writes, false);
-    let revision = device.config().unwrap().settings().revision;
+    let base = device.config().unwrap().settings().base;
     let mut lease = Some(Arc::new(()));
     let (request, _rx) = Request::new(DeviceCommand::Dpi(Action::Inspect));
     let guard = Guard {
-        telemetry: &Default::default(),
         lease: Arc::downgrade(lease.as_ref().unwrap()),
         deadline: request.deadline,
         started: &request.started,
@@ -188,13 +197,7 @@ fn retirement_between_axis_writes_stops_io() {
         }
         reply
     });
-    let outcome = channel.execute(
-        Action::Set {
-            revision,
-            value: 810,
-        },
-        &guard,
-    );
+    let outcome = channel.execute(Action::Set { base, value: 810 }, &guard, &connected());
     assert_eq!(outcome.unwrap_err(), Error::Unconfirmed);
     drop(device);
     assert_eq!(writes.len(), 1);
@@ -205,7 +208,7 @@ fn physical_switch_after_active_read_cancels_before_first_write() {
     for changed in [PROFILE, 0xc98] {
         let mut writes = vec![];
         let mut device = mock(&mut writes, false);
-        let revision = device.config().unwrap().settings().revision;
+        let base = device.config().unwrap().settings().base;
         let mut read_stage = false;
         let mut channel = Channel(|packet: &[u8]| {
             let mut response = (device.0)(packet)?;
@@ -216,13 +219,7 @@ fn physical_switch_after_active_read_cancels_before_first_write() {
             read_stage |= address == 0xc98;
             Ok(response)
         });
-        let result = run(
-            &mut channel,
-            Action::Set {
-                revision,
-                value: 810,
-            },
-        );
+        let result = run(&mut channel, Action::Set { base, value: 810 });
         assert_eq!(result.reply.unwrap_err(), Error::Conflict);
         drop(device);
         assert!(writes.is_empty());
@@ -234,16 +231,16 @@ fn report_switch_with_same_dpi_prevents_write() {
     let mut writes = vec![];
     let mut device = mock(&mut writes, false);
     let config = device.config().unwrap();
-    let telemetry = Telemetry::default();
+    let telemetry = connected();
     let mut report = config.reading();
-    telemetry.lock().record(report);
+    telemetry.report(report);
     let mut channel = Channel(|packet: &[u8]| {
         report.stage = 0;
-        telemetry.lock().record(report);
+        telemetry.report(report);
         (device.0)(packet)
     });
     let action = Action::Set {
-        revision: config.settings().revision,
+        base: config.settings().base,
         value: 810,
     };
     assert_eq!(
@@ -258,7 +255,7 @@ fn report_switch_with_same_dpi_prevents_write() {
 fn lost_final_ack_uses_first_complete_readback() {
     let mut writes = vec![];
     let mut device = mock(&mut writes, false);
-    let revision = device.config().unwrap().settings().revision;
+    let base = device.config().unwrap().settings().base;
     let mut reads = None;
     let mut channel = Channel(|packet: &[u8]| {
         if let Some(n) = &mut reads {
@@ -274,15 +271,16 @@ fn lost_final_ack_uses_first_complete_readback() {
         }
         response
     });
-    let result = run(
-        &mut channel,
-        Action::Set {
-            revision,
-            value: 810,
-        },
-    );
+    let result = run(&mut channel, Action::Set { base, value: 810 });
     assert!(result.reply.is_ok());
-    assert_eq!(result.observation.unwrap().dpi, Patch::Set(810));
+    assert_eq!(
+        result.observation.unwrap().dpi,
+        Patch::Set(Value::Active(Reading {
+            profile: 1,
+            stage: 1,
+            axes: [810, 810]
+        }))
+    );
     assert_eq!(reads, Some(6));
     drop(device);
     assert_eq!(writes.len(), 2);
@@ -293,14 +291,14 @@ fn physical_switch_after_x_stops_y_and_keeps_new_stage() {
     let mut writes = vec![];
     let mut device = mock(&mut writes, false);
     let initial = device.config().unwrap();
-    let telemetry = Telemetry::default();
-    telemetry.lock().record(initial.reading());
+    let telemetry = connected();
+    telemetry.report(initial.reading());
     let mut switched = false;
     let mut channel = Channel(|packet: &[u8]| {
         let result = (device.0)(packet);
         if packet[2] == WRITE {
             switched = true;
-            telemetry.lock().record(Reading {
+            telemetry.report(Reading {
                 stage: 0,
                 profile: 1,
                 axes: [400; 2],
@@ -314,7 +312,7 @@ fn physical_switch_after_x_stops_y_and_keeps_new_stage() {
         Ok(reply)
     });
     let action = Action::Set {
-        revision: initial.settings().revision,
+        base: initial.settings().base,
         value: 810,
     };
     let result = channel.apply(action, &telemetry).unwrap();
@@ -331,11 +329,11 @@ fn reports_of_the_edit_itself_do_not_abort_the_second_axis() {
         let mut writes = vec![];
         let mut device = mock(&mut writes, false);
         let initial = device.config().unwrap();
-        let telemetry = Telemetry::default();
-        telemetry.lock().record(initial.reading());
+        let telemetry = connected();
+        telemetry.report(initial.reading());
         let mut channel = Channel(|packet: &[u8]| {
             if packet[2] == WRITE && packet[4] == 0x8a {
-                telemetry.lock().record(Reading {
+                telemetry.report(Reading {
                     axes,
                     ..initial.reading()
                 });
@@ -343,7 +341,7 @@ fn reports_of_the_edit_itself_do_not_abort_the_second_axis() {
             (device.0)(packet)
         });
         let action = Action::Set {
-            revision: initial.settings().revision,
+            base: initial.settings().base,
             value: 810,
         };
         let result = channel.apply(action, &telemetry).unwrap();
@@ -360,8 +358,8 @@ fn delayed_axis_report_during_verification_allows_one_read_only_check() {
         let mut writes = vec![];
         let mut device = mock(&mut writes, false);
         let initial = device.config().unwrap();
-        let telemetry = Telemetry::default();
-        telemetry.lock().record(initial.reading());
+        let telemetry = connected();
+        telemetry.report(initial.reading());
         let mut final_reads = None;
         let mut channel = Channel(|packet: &[u8]| {
             if packet[2] == WRITE && packet[4] == 0xca {
@@ -369,7 +367,7 @@ fn delayed_axis_report_during_verification_allows_one_read_only_check() {
             } else if let Some(count) = &mut final_reads {
                 *count += 1;
                 if *count == 1 || (repeat && *count == 7) {
-                    telemetry.lock().record(Reading {
+                    telemetry.report(Reading {
                         axes: [810, 800],
                         stage,
                         ..initial.reading()
@@ -379,7 +377,7 @@ fn delayed_axis_report_during_verification_allows_one_read_only_check() {
             (device.0)(packet)
         });
         let action = Action::Set {
-            revision: initial.settings().revision,
+            base: initial.settings().base,
             value: 810,
         };
         let verified = channel.apply(action, &telemetry).unwrap();
@@ -387,11 +385,65 @@ fn delayed_axis_report_during_verification_allows_one_read_only_check() {
         assert_eq!(
             telemetry
                 .lock()
-                .conflicts(verified.sequence, verified.reading),
+                .dpi
+                .conflicts(verified.sequence, Value::Active(verified.reading)),
             repeat || stage == 0
         );
         assert_eq!(verified.error, None);
         drop(device);
         assert_eq!(writes.len(), 2);
+    }
+}
+
+#[test]
+fn switch_and_return_while_queued_or_reading_never_writes() {
+    for queued in [true, false] {
+        let mut writes = vec![];
+        let mut device = mock(&mut writes, false);
+        let initial = device.config().unwrap();
+        let telemetry = connected();
+        let original = initial.reading();
+        telemetry.report(original);
+        let mut base = initial.settings().base;
+        base.changed_seq = telemetry.lock().dpi.changed_seq;
+        let command = DeviceCommand::Dpi(Action::Set { base, value: 810 });
+        let change = || {
+            telemetry.report(Reading {
+                stage: 0,
+                ..original
+            });
+            telemetry.report(original);
+        };
+        if queued {
+            change();
+            assert_eq!(command.check(&telemetry.lock()), Err(Error::Conflict));
+        } else {
+            assert!(command.check(&telemetry.lock()).is_ok());
+        }
+        let lease = Arc::new(());
+        let (request, _rx) = Request::new(command);
+        let guard = Guard {
+            lease: Arc::downgrade(&lease),
+            deadline: request.deadline,
+            started: &request.started,
+            caller: &request.reply,
+        };
+        let DeviceCommand::Dpi(action) = request.command else {
+            panic!("expected DPI")
+        };
+        let mut inject = !queued;
+        let mut channel = Channel(|packet: &[u8]| {
+            if inject {
+                change();
+                inject = false;
+            }
+            (device.0)(packet)
+        });
+        assert_eq!(
+            channel.execute(action, &guard, &telemetry).unwrap_err(),
+            Error::Conflict
+        );
+        drop(device);
+        assert!(writes.is_empty());
     }
 }

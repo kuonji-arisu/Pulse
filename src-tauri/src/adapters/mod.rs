@@ -4,24 +4,22 @@ use crate::core::{
     state::{DeviceUpdate, Patch},
     Capability, Profile,
 };
+use crate::{
+    command::{DeviceCommand, Guard, Outcome},
+    features::Observations,
+};
 use hidapi::DeviceInfo;
-#[derive(Clone, Copy)]
-pub enum Mode {
-    Stream(fn(&[u8]) -> Option<DeviceUpdate>),
-    Poll {
-        seconds: u64,
-        request: fn() -> [u8; 65],
-        parse: fn(&[u8]) -> Option<DeviceUpdate>,
-    },
-}
+pub type Handler =
+    fn(&hidapi::HidApi, &DeviceInfo, DeviceCommand, &Guard, &Observations) -> Outcome;
+use crate::acquisition::Acquisition;
 #[derive(Clone, Copy)]
 pub struct Adapter {
     pub model: &'static str,
     pub name: &'static str,
     pub kind: &'static str,
     pub manufacturer: &'static str,
-    pub mode: Mode,
-    pub execute: Option<crate::command::Handler>,
+    pub acquisition: Acquisition,
+    pub execute: Option<Handler>,
     pub capabilities: &'static [Capability],
 }
 type Probe = fn(&DeviceInfo) -> Option<Adapter>;
@@ -33,10 +31,7 @@ pub fn identify(info: &DeviceInfo) -> Option<Adapter> {
 
 impl Adapter {
     pub fn profile(self) -> Profile {
-        let poll_seconds = match self.mode {
-            Mode::Stream(_) => None,
-            Mode::Poll { seconds, .. } => Some(seconds),
-        };
+        let poll_seconds = self.acquisition.policy.interval;
         Profile {
             capabilities: self.capabilities,
             model: self.model,
@@ -62,10 +57,14 @@ mod tests {
                 continue;
             };
             let dev = info.open_device(&api).unwrap();
-            let value = match adapter.mode {
-                Mode::Poll { request, parse, .. } => crate::session::query(&dev, &request(), parse),
-                Mode::Stream(parse) => {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let value = match adapter.acquisition.stream {
+                None => adapter.acquisition.exchange(
+                    |b| dev.write(b).ok(),
+                    |b, t| dev.read_timeout(b, t).ok(),
+                    |_| true,
+                ),
+                Some(parse) => {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
                     let mut b = [0; 256];
                     let mut ignored = 0;
                     loop {

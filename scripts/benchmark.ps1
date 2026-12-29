@@ -1,4 +1,4 @@
-param([int]$Cold=5,[int]$Warm=100,[int]$Rebuild=3,[int]$Cards=2)
+param([int]$Cold=5,[int]$Warm=100,[int]$Rebuild=3,[int]$Cards=2,[ValidateRange(1,86400)][int]$IdleSeconds=30)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $exe=(Resolve-Path "$PSScriptRoot/../src-tauri/target/release/pulse-bench.exe").Path
@@ -6,6 +6,8 @@ if(Get-Process pulse-bench -ErrorAction SilentlyContinue){throw 'Close the previ
 $root=$null
 $rows=[Collections.Generic.List[object]]::new()
 function Open-BenchmarkPanel($kind){
+    $buttons=@()
+    $close=$null
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $launcher=Start-Process $exe -WindowStyle Hidden -PassThru
     if($kind -eq 'cold'){$script:root=$launcher}
@@ -25,7 +27,8 @@ function Open-BenchmarkPanel($kind){
         }
         Start-Sleep -Milliseconds 5
     }while($clock.Elapsed.TotalSeconds -lt 10)
-    throw "Panel not ready ($kind)"
+    $visible = @($buttons).Count
+    throw "Panel not ready ($kind), title = [$($root.MainWindowTitle)], cards = $visible/$Cards, hide control = $([bool]$close)"
 }
 function Hide-BenchmarkPanel {
     $hide.Invoke()
@@ -69,9 +72,9 @@ try{
         if(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe' AND ParentProcessId=$($root.Id)"){throw 'WebView still present'}
         if($i -eq 1){
             $start=$root.CPU
-            Start-Sleep -Seconds 30
+            Start-Sleep -Seconds $IdleSeconds
             $root.Refresh()
-            "idle CPU seconds over 30s = $($root.CPU-$start)"
+            "idle CPU seconds over ${IdleSeconds}s = $($root.CPU-$start)"
             Measure-BenchmarkTree 'idle'
         }
         Open-BenchmarkPanel rebuild

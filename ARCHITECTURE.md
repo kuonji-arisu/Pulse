@@ -4,6 +4,18 @@ Pulse is a Windows tray utility for peripheral status, notifications, and a few 
 
 This guide describes the current implementation and the decisions that should survive a refactor. [ADR 001](docs/ADR-001.md) records the original decision and acceptance cases. [AGENTS.md](AGENTS.md) lists the contributor rules.
 
+## Stable boundaries
+
+The contracts below are frozen for built-in integrations. Extend typed variants and model data as needed. Changes to ownership, ordering or recovery semantics require a reproducible case, a regression test and an update here. Rust and Vue ship together and can evolve their private wire format together.
+
+## Dependency rules
+
+- Identity, samples, patches and observation ordering are foundational types. They have no application, protocol or transport dependencies.
+- A feature owns its data model, permissions, editing semantics and consistency rules. Simple samples, typed controls and independent editors can coexist without a common feature trait.
+- Protocols own framing, validation and the order of exchanges. Adapters select protocols, declare supported operations and translate device data. Neither owns panel state.
+- Sessions own workers, handles, cancellation, deadlines and ordered delivery. Feature dispatch belongs in typed contracts outside the scheduling loop. Registry selects bindings and commits state. Only application services manage IPC, preferences, alerts and warning lifetime.
+- Vue depends on the wire contract. Application state and feature drafts have separate lifetimes.
+
 ## Ownership
 
 Rust owns device state for the lifetime of the tray process. Vue owns presentation for the lifetime of a disposable panel. The coordinator is the sole writer of the device registry.
@@ -12,6 +24,7 @@ Rust owns device state for the lifetime of the tray process. Vue owns presentati
 | --- | --- | --- |
 | Discovery | HID enumeration, hotplug, worker replacement | [monitor.rs](src-tauri/src/monitor.rs), [hotplug.rs](src-tauri/src/hotplug.rs) |
 | Session | Handles, serialized requests, reads, timeouts, retries and shutdown | [session.rs](src-tauri/src/session.rs) |
+| Feature | Operation semantics, editing dependencies and typed state | [features](src-tauri/src/features/), [Vue editors](src/features/) |
 | Protocol | Request bytes, decoding and report validation | [protocols](src-tauri/src/protocols/) |
 | Adapter | Interface matching, sampling policy, supported operations and translation into device updates | [adapters](src-tauri/src/adapters/) |
 | Device core | Logical identity, source selection, field samples and atomic commits | [core](src-tauri/src/core/) |
@@ -48,6 +61,8 @@ Each binding gets a new generation. Validate it before accepting data, errors or
 
 Each current integration uses a single-address HID session. The VT3S Pro V2 receiver exposes independent collections for telemetry, command output and responses. The session matches these collections by Windows container ID. This match identifies the receiver only. A real multi-device receiver still needs protocol-specific addressing and reply dispatch.
 
+[Acquisition](src-tauri/src/acquisition.rs) combines optional stream and query parsers. An adapter declares connect, refresh and periodic triggers independently. A single reader recognizes query replies and forwards interleaved stream packets within the query budget. One trigger sends at most one request. A failed query on a hybrid channel leaves its stream running. Explicit configuration reads use the command queue. The current command worker requires independent HID collections. A device sharing a response channel with commands must multiplex them on that channel's reader.
+
 ### Device commands
 
 Route explicit device actions through [DeviceCommand](src-tauri/src/command.rs). Add an enum variant, a typed response and adapter support when introducing a new operation. Reuse the coordinator events, session queue, deadlines and result handling. Allocate a worker per independent communication resource. Features sharing a response channel share its worker.
@@ -57,7 +72,21 @@ Route explicit device actions through [DeviceCommand](src-tauri/src/command.rs).
 3. The worker checks a single deadline, including queue time, before each exchange and retry. Reject abandoned requests before the first write. After a write begins, finish verification within the same deadline while the binding remains valid. Never retry a write blindly. The deadline stops subsequent I/O. It cannot interrupt an OS call already blocked inside HIDAPI.
 4. Return the operation result and any verified observation independently. Commit valid readback even on a mismatch. Discard observations from retired bindings. If a write may have happened without reliable confirmation, report an unconfirmed change and let the user reread the device.
 
-For [DPI](src-tauri/src/dpi.rs), the configuration fingerprint (`revision`) covers the profile, selected stage and both axes of each enabled stage. The session counter (`dpiRevision`) changes only when the active profile, stage or either active axis changes. Publish these changes immediately. Snapshots and command replies carry the same counter so Vue can reject stale editors in either delivery order. The receiver adapter enables edits only on a reported 2.4 GHz link. The UI exposes one value and invalidates an editor that conflicts with newer telemetry. The [protocol notes](docs/vt3s-pro-v2.md) describe partial writes and physical verification.
+### Edit ordering
+
+| Identifier | Authority | Purpose |
+| --- | --- | --- |
+| Binding generation | Registry | Reject stale commands, samples and removals |
+| Snapshot version | Publisher | Reject older IPC deliveries in Vue |
+| Observation sequence | Binding clock | Order accepted batches against reads in flight |
+| Changed sequence | Feature dependency | Invalidate drafts after a switch and return |
+| Configuration token | Protocol | Compare the configuration read from hardware |
+
+[Observation evidence](src-tauri/src/core/observation.rs) only serves concurrency checks. Hold the binding lock through comparison, sequence allocation, evidence update and event enqueue. The registry alone commits public state. Sample time describes freshness and cannot order two reports within one second.
+
+[DPI](src-tauri/src/features/dpi.rs) accepts a scalar or an active profile, stage and axis pair. One observation supplies both the card value and the edit context. The [editor](src/features/dpi/) keeps the draft locally and sends the original `base` with every select or set. Reply `base.changedSeq` and snapshot `edits.dpi` refer to the same dependency. A later mark invalidates the editor in either delivery order. Equal reports leave the mark intact.
+
+Check identity, generation, permission and parameters at admission. At dequeue check lease, deadline, operation eligibility and edit base. Read the configuration and compare `configToken`. Recheck the active target and compare the change mark under the binding lock when authorizing the first write. Subsequent writes allow only protocol-specific intermediate states. Reconcile verified readback against intervening reports before delivery. A physical change and return with no observed intermediate state can escape detection. See [receiver limits](docs/vt3s-pro-v2.md).
 
 ### Command consistency requirements
 
@@ -80,7 +109,7 @@ Keep four questions independent.
 
 Rust enums and TypeScript discriminated unions describe shared capabilities. Device category controls presentation. Manufacturer is display metadata. Reevaluate capabilities when a binding, configuration or adaptation changes. Ordinary telemetry reuses the profile.
 
-The current capabilities are battery and DPI. The VT3S Pro V2 receiver supports DPI adjustment. Its wired profile remains read-only. Polling rate exists in the sample model for replay coverage. Neither adapter advertises a polling-rate control.
+The current capabilities are battery and DPI. Current DPI telemetry, stage inspection, stage selection and value editing are separate permissions. Intersect declared operations with runtime availability. Missing runtime evidence grants no access. The VT3S Pro V2 receiver supports DPI adjustment. Its wired profile remains read-only. Polling rate exists in the sample model for replay coverage. Neither adapter advertises a polling-rate control.
 
 ### Atomic updates
 
@@ -159,6 +188,6 @@ cargo test --manifest-path src-tauri/Cargo.toml --release
 | T06–T10 | Late bindings, distinct identities, verified path changes, shared addresses and read-only support |
 | T11–T12 | Independent freshness, report replay, query counts and compatibility with card values |
 
-See [Rust acceptance tests](src-tauri/src/acceptance.rs), [session tests](src-tauri/src/session.rs) and [frontend tests](tests/devices.test.mjs). T07–T09 use simulated bindings and preference maps.
+See [architecture checks](docs/architecture-verification.md), [Rust acceptance tests](src-tauri/src/acceptance.rs), [session tests](src-tauri/src/session/tests.rs) and [frontend tests](tests/devices.test.mjs). T07–T09 use simulated bindings and preference maps.
 
 For a physical regression, run the separate [hardware check](README.md) with the affected devices connected. Record model, link, observed readings and query cadence. Compare initial load, manual refresh, disconnect, reconnect and reopening after WebView destruction. Check that route changes preserve the lower-right anchor without a white scrollbar corner. For resource measurements, include WebView descendants and report private memory separately from working set.

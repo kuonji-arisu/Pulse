@@ -46,3 +46,18 @@ A separate Release run with the two receivers attached measured 1,000 warm opens
 | Hidden for 34 seconds | 6.32 | 31.66 | 333 |
 
 Private memory fell several times while the panel was still open. The working set continued to rise across the checkpoints. After eviction there were zero WebView descendants. The next 30 seconds consumed 0.015625 process CPU seconds. This sample is too short to characterize a full wireless polling cycle.
+
+## Architecture comparison
+
+The baseline was commit 335e2d2. Both runs used two 2.4 GHz receivers with the same harness and no other Pulse instance. Use -Cold 3 -Warm 50 -Rebuild 2 -Cards 2 -IdleSeconds 190 to include one 180-second keyboard interval. Each latency cell reports median / P95 in milliseconds.
+
+| Run | Warm | WebView rebuild | Cold |
+| --- | ---: | ---: | ---: |
+| Baseline | 42.1 / 56.4 | 343.8 / 372.6 | 494.2 / 709.5 |
+| Refactored | 46.5 / 95.0 | 296.5 / 303.9 | 517.2 / 647.7 |
+
+After 190 seconds idle, private memory was 6.71 MiB before and 6.75 MiB after. Both had zero WebView descendants, 33.35 MiB working set, 340 handles and 28 threads. The measured main-process CPU deltas were 0.015625 and 0 seconds respectively. A zero delta is limited by timer resolution. These are short samples with two devices. They do not measure 24-hour stability or idle behavior with no receivers.
+
+One subsequent cold run timed out before UI Automation detected an interactive two-card panel within 10 seconds. Its cause remains unknown. It is excluded from the completed-run latency statistics. The harness now reports the window title, card count and hide-control presence on timeout.
+
+A repeat on the final build measured 43.3 / 49.2 ms warm (100), 311.7 / 315.8 ms on rebuild (2) and 495.4 / 528.1 ms cold (3). Both hidden checks had zero WebView processes and 5.79–6.00 MiB private memory. A separate 10-launch cold run completed at 498.5 / 547.7 ms. The higher first warm P95 did not recur. The small rebuild and cold samples cannot establish a performance improvement.

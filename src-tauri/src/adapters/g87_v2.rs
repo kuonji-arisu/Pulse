@@ -1,4 +1,4 @@
-use super::{Adapter, Capability, DeviceInfo, DeviceUpdate, Mode, Patch};
+use super::{Acquisition, Adapter, Capability, DeviceInfo, DeviceUpdate, Patch};
 use crate::protocols::glw;
 pub(super) fn probe(d: &DeviceInfo) -> Option<Adapter> {
     if d.vendor_id() != 0x3837
@@ -11,25 +11,34 @@ pub(super) fn probe(d: &DeviceInfo) -> Option<Adapter> {
     profile(d.product_id())
 }
 pub(crate) fn profile(pid: u16) -> Option<Adapter> {
-    let mode = match pid {
-        0x2015 => Mode::Poll {
-            seconds: 30,
-            request: glw::request,
-            parse: |bytes| parse(bytes, "USB"),
-        },
-        0x3033 => Mode::Poll {
-            seconds: 180,
-            request: glw::request,
-            parse: |bytes| parse(bytes, "2.4 GHz"),
-        },
+    use crate::acquisition::{Parser, Policy, Query};
+    let (seconds, parse): (u64, Parser) = match pid {
+        0x2015 => (30, |bytes| parse(bytes, "USB")),
+        0x3033 => (180, |bytes| parse(bytes, "2.4 GHz")),
         _ => return None,
+    };
+    const REQUEST: [u8; 65] = glw::request();
+    let acquisition = Acquisition {
+        stream: None,
+        query: Some(Query {
+            request: &REQUEST,
+            parse,
+            buffer_size: 65,
+            timeout_ms: 700,
+            max_reads: 4,
+        }),
+        policy: Policy {
+            on_connect: true,
+            on_refresh: true,
+            interval: Some(seconds),
+        },
     };
     Some(Adapter {
         model: "mchose-g87-v2",
         name: "MCHOSE G87 V2",
         kind: "keyboard",
         manufacturer: "MCHOSE",
-        mode,
+        acquisition,
         execute: None,
         capabilities: &[Capability::Battery {
             read: true,

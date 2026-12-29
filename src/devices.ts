@@ -1,10 +1,11 @@
+type Operation = "inspectStages" | "selectStage" | "setDpi";
 export type Capability =
   | {
       kind: "battery";
       read: boolean;
       charging: "unknown" | "unsupported" | "supported";
     }
-  | { kind: "dpi"; read: boolean; write: boolean };
+  | { kind: "dpi"; current: boolean; operations: Operation[] };
 type Sample<T> = { value: T; time: number };
 const statuses = {
   waiting: "等待上报",
@@ -34,8 +35,8 @@ export interface Reading {
 export interface Device {
   id: string;
   generation: number;
-  commandsAvailable: boolean;
-  dpiRevision: number;
+  available: Operation[];
+  edits: { dpi: number | null };
   model: string;
   name: string;
   kind: string;
@@ -111,7 +112,7 @@ export function present(
   const expired = (sample: Sample<unknown> | null) =>
     sample !== null && Math.abs(Math.floor(now) - sample.time) > expires;
   const battery = device.capabilities.find((c) => c.kind === "battery");
-  const hasDpi = device.capabilities.some((c) => c.kind === "dpi" && c.read);
+  const hasDpi = device.capabilities.some((c) => c.kind === "dpi" && c.current);
   const reading: Reading = {
     level: samples.level?.value ?? null,
     charging:
@@ -148,4 +149,12 @@ export function present(
     dpiStale: hasDpi && expired(samples.dpi),
     reporting: connection === "reporting",
   };
+}
+
+export function can(device: Device, op: Operation) {
+  return (
+    device.capabilities.some(
+      (c) => "operations" in c && c.operations.includes(op),
+    ) && device.available.includes(op)
+  );
 }

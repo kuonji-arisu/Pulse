@@ -2,7 +2,7 @@ pub struct Status {
     pub level: u8,
     pub charging: bool,
     pub link: u8,
-    pub dpi: crate::dpi::Reading,
+    pub dpi: crate::features::dpi::Reading,
 }
 pub fn parse(b: &[u8]) -> Option<Status> {
     if b.len() != 19 || b[0] != 7 || !matches!(b[7], 1 | 2) || b[8] > 100 {
@@ -12,7 +12,7 @@ pub fn parse(b: &[u8]) -> Option<Status> {
         level: b[8],
         charging: b[7] == 2,
         link: b[1] & 15,
-        dpi: crate::dpi::Reading {
+        dpi: crate::features::dpi::Reading {
             profile: b[12],
             stage: b[2],
             axes: [
