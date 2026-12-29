@@ -959,3 +959,56 @@ fn another_model_reuses_query_protocol_with_interleaved_reports() {
         keyboard.profile().capabilities
     );
 }
+
+#[test]
+fn atk_receiver_identifies_the_paired_mouse_and_alerts_only_on_battery() {
+    use crate::adapters::atk_f1_v2::identify;
+    for (pid, mid, name) in [
+        (0x11d9, 7, "ATK F1 V2 Extreme"),
+        (0x11d9, 8, "ATK F1 V2 Ultimate"),
+        (0x11d9, 12, "ATK F1 V2 Ultra Max"),
+        (0x11d9, 13, "ATK F1 V2 Leviatán"),
+        (0x1278, 33, "ATK F1 V2 Ultra Max"),
+        (0x11d9, 10, "ATK 8K Mouse"),
+    ] {
+        let adapter = identify(0x373b, pid, 0xff02, 2).unwrap();
+        assert!(adapter.execute.is_none());
+        let mut registry = Registry::default();
+        let binding = registry.bind(route(b"atk"), adapter.profile(), None);
+        let mut alerts = Alerts::default();
+        let prefs = Preferences {
+            threshold: 15,
+            enabled: true,
+        };
+        for (time, charging, alert) in [(1, 1, None), (2, 0, Some(13)), (3, 0, None)] {
+            let mut replies = [(3, 1, 1, 0), (16, 2, 1, mid), (4, 2, 13, charging)].into_iter();
+            let mut sent = vec![];
+            let update = adapter
+                .acquisition
+                .exchange(
+                    |p| {
+                        assert_eq!(p.len(), 17);
+                        assert_eq!(p[0], 8);
+                        assert!(p[2..16].iter().all(|&b| b == 0));
+                        assert_eq!(p[16], 0x4d - p[1]);
+                        sent.push(p[1]);
+                        Some(p.len())
+                    },
+                    |buf, _| {
+                        let (cmd, len, v, w) = replies.next()?;
+                        buf[..8].copy_from_slice(&[8, cmd, 0, 0, 0, len, v, w]);
+                        buf[16] = 0x55u8.wrapping_sub(cmd + 8 + len + v + w);
+                        Some(17)
+                    },
+                    |_| panic!(),
+                )
+                .unwrap();
+            assert_eq!(sent, [3, 16, 4]);
+            registry.commit(binding, update, time).unwrap();
+            let device = &registry.snapshot()[0];
+            assert_eq!(device.profile.name, name);
+            assert_eq!(device.link, "2.4 GHz");
+            assert_eq!(delivered(&mut alerts, &registry, prefs, time), alert);
+        }
+    }
+}

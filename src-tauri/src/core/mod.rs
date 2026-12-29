@@ -171,7 +171,11 @@ impl Registry {
         if let Some(link) = u.link {
             d.link = link;
         }
-        let context_changed = d.edits.merge(u.edits);
+        let mut context_changed = d.edits.merge(u.edits);
+        if let Some(name) = u.display_name {
+            context_changed |= d.profile.name != name;
+            d.profile.name = name;
+        }
         if !context_changed && old == (d.samples, d.connection, d.link, d.available) {
             return None;
         }

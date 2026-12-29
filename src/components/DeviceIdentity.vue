@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Device } from "../devices";
-import { Cable } from "@lucide/vue";
+import { Cable, Mouse } from "@lucide/vue";
 const artwork: Record<string, string> = {
   "rapoo-v3-pro": "mouse",
   "mchose-g87-v2": "keyboard",
@@ -14,7 +14,9 @@ defineProps<{ device: Device }>();
       aria-hidden="true"
       class="product"
       :class="artwork[device.model]"
-    /><Cable v-else aria-hidden="true" />
+    />
+    <Mouse v-else-if="device.kind === 'mouse'" aria-hidden="true" />
+    <Cable v-else aria-hidden="true" />
     <div class="name">
       <h2 class="heading">{{ device.name }}</h2>
       <div class="caption"><slot /></div>

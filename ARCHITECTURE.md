@@ -111,7 +111,7 @@ Keep four questions independent.
 
 Rust enums and TypeScript discriminated unions describe shared capabilities. Device category controls presentation. Manufacturer is display metadata. Reevaluate capabilities when a binding, configuration or adaptation changes. Ordinary telemetry reuses the profile.
 
-The current capabilities are battery, DPI and [keyboard lighting](docs/g87-v2.md). Current DPI telemetry, stage inspection, stage selection and value editing are separate permissions. Intersect declared operations with runtime availability. Missing runtime evidence grants no access. The VT3S Pro V2 receiver supports DPI adjustment. Its wired profile remains read-only. Polling rate exists in the sample model for replay coverage. Neither adapter advertises a polling-rate control.
+The current capabilities are battery, DPI and [keyboard lighting](docs/g87-v2.md). Current DPI telemetry, stage inspection, stage selection and value editing are separate permissions. Intersect declared operations with runtime availability. Missing runtime evidence grants no access. The VT3S Pro V2 receiver supports DPI adjustment. Its wired profile remains read-only. Polling rate exists in the sample model for replay coverage. No adapter advertises a polling-rate control. The [ATK F1 V2 adapter](docs/atk-f1-v2.md) can refine a shared receiver’s display name from a model report. This label never changes identity, capabilities or authorization.
 
 ### Atomic updates
 

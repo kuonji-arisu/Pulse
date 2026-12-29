@@ -52,6 +52,7 @@ impl<T: Copy + PartialEq> Patch<T> {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct DeviceUpdate {
+    pub display_name: Option<&'static str>,
     pub available: Option<crate::features::Operations>,
     pub level: Patch<u8>,
     pub charging: Patch<bool>,

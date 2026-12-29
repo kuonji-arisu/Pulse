@@ -1,3 +1,4 @@
+pub(crate) mod atk_f1_v2;
 pub(crate) mod g87_v2;
 pub(crate) mod vt3s_pro_v2;
 use crate::core::{
@@ -29,7 +30,7 @@ pub struct Adapter {
     pub capabilities: &'static [Capability],
 }
 type Probe = fn(&DeviceInfo) -> Option<Adapter>;
-const PROBES: &[Probe] = &[vt3s_pro_v2::probe, g87_v2::probe];
+const PROBES: &[Probe] = &[vt3s_pro_v2::probe, g87_v2::probe, atk_f1_v2::probe];
 
 pub fn identify(info: &DeviceInfo) -> Option<Adapter> {
     PROBES
