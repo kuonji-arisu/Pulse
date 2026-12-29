@@ -39,6 +39,10 @@ impl Session {
         let lease = self
             .grants
             .lease(request.command.operation(), request.submitted);
+        if lease.strong_count() == 0 {
+            let _ = request.reply.send(Err(CommandError::Unavailable));
+            return;
+        }
         let job = (request, lease);
         match self.commands.try_send(Some(job)) {
             Ok(()) | Err(TrySendError::Full(None) | TrySendError::Disconnected(None)) => {}

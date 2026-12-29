@@ -84,7 +84,7 @@ fn simulated_light_uses_the_same_queue_and_lease() {
     };
     let mut initial = (keyboard.acquisition.query.unwrap().run)(&mut exchange).unwrap();
     initial.accept(&mut observations.lock(), 1);
-    let (queue, rx) = mpsc::sync_channel(2);
+    let (queue, rx) = mpsc::sync_channel(1);
     let (events, results) = mpsc::sync_channel(2);
     registry.commit(binding, initial, 1).unwrap();
     let light = crate::features::lighting::Lighting {
@@ -101,7 +101,7 @@ fn simulated_light_uses_the_same_queue_and_lease() {
     };
     use crate::features::Operation::{InspectStages, SetLight};
     // The reader can revoke and recover while the coordinator still sees the old snapshot.
-    let (expired, denied) = Request::new(cmd());
+    let (expired, mut denied) = Request::new(cmd());
     observations.lock().set_available(&[]);
     observations
         .lock()
@@ -124,6 +124,13 @@ fn simulated_light_uses_the_same_queue_and_lease() {
     };
     session.dispatch(expired);
     session.dispatch(first);
+    assert!(matches!(
+        denied.try_recv(),
+        Ok(Err(CommandError::Unavailable))
+    ));
+    let (extra, busy) = Request::new(cmd());
+    session.dispatch(extra);
+    assert!(matches!(busy.blocking_recv(), Ok(Err(CommandError::Busy))));
     serve(
         rx.try_iter().flatten(),
         binding,
@@ -133,23 +140,21 @@ fn simulated_light_uses_the_same_queue_and_lease() {
             g87_v2::toggle(&mut exchange, command, guard, obs).unwrap_or_else(Outcome::from)
         },
     );
-    for expected in [false, true] {
-        let Event::Completed(b, _, outcome, reply, wrote) = results.try_recv().unwrap() else {
-            panic!()
-        };
-        assert_eq!((b, wrote), (binding, expected));
-        if expected {
-            registry
-                .commit(b, outcome.observation.unwrap(), outcome.sampled_at)
-                .unwrap();
-            let snapshot = serde_json::to_value(&registry.snapshot()[0]).unwrap();
-            let response = serde_json::to_value(outcome.reply.as_ref().unwrap()).unwrap();
-            assert_eq!(snapshot["edits"]["lighting"], 2);
-            assert_eq!(response["data"]["changedSeq"], 2);
-            assert_eq!(snapshot["samples"]["lighting"]["value"]["indicator"], 100);
-        }
-        reply.send(outcome.reply).unwrap();
-    }
+
+    let Event::Completed(b, _, outcome, reply, wrote) = results.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!((b, wrote), (binding, true));
+    assert!(results.try_recv().is_err());
+    registry
+        .commit(b, outcome.observation.unwrap(), outcome.sampled_at)
+        .unwrap();
+    let snapshot = serde_json::to_value(&registry.snapshot()[0]).unwrap();
+    let response = serde_json::to_value(outcome.reply.as_ref().unwrap()).unwrap();
+    assert_eq!(snapshot["edits"]["lighting"], 2);
+    assert_eq!(response["data"]["changedSeq"], 2);
+    assert_eq!(snapshot["samples"]["lighting"]["value"]["indicator"], 100);
+    reply.send(outcome.reply).unwrap();
     session.join();
     assert_eq!(observations.lock().lighting.value, Some(light));
     assert_eq!(writes, [(100, 100)]);
@@ -157,9 +162,5 @@ fn simulated_light_uses_the_same_queue_and_lease() {
     assert!(matches!(
         received.blocking_recv(),
         Ok(Ok(Response::Light(v))) if v.lighting==light
-    ));
-    assert!(matches!(
-        denied.blocking_recv(),
-        Ok(Err(CommandError::Unavailable))
     ));
 }

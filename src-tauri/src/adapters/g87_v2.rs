@@ -145,7 +145,7 @@ pub(crate) fn toggle(
     if target == previous {
         return Ok(result(current, Ok(Response::Light(target.into()))));
     }
-    if glw::profile(exchange) != Some(profile) {
+    if glw::profile(exchange).ok_or(Error::Io)? != profile {
         return Err(Error::Conflict);
     }
     let latest = glw::config(exchange, profile).ok_or(Error::Io)?;
@@ -179,6 +179,68 @@ mod tests {
     use super::*;
     use crate::{command::Request, features::lighting::Lighting};
     use std::sync::Arc;
+
+    #[test]
+    fn failed_profile_recheck_is_io_before_write_and_unconfirmed_after() {
+        for (failed_read, expected) in [(2, Error::Io), (3, Error::Unconfirmed)] {
+            for corrupt in [false, true] {
+                let lease = Arc::new(());
+                let (request, _rx) =
+                    Request::new(DeviceCommand::SetLight(crate::features::lighting::Toggle {
+                        enabled: true,
+                        changed_seq: 1,
+                    }));
+                let guard = Guard {
+                    lease: Arc::downgrade(&lease),
+                    deadline: request.deadline,
+                    started: &request.started,
+                    caller: &request.reply,
+                };
+                let observations = Observations::default();
+                let mut config = [0; 64];
+                config[..5].copy_from_slice(&[170, 5, 0, 56, 56]);
+                let mut reads = 0;
+                let mut writes = 0;
+                let mut exchange = |p: &[u8], accept: &dyn Fn(&[u8]) -> bool| {
+                    let reply = match p[2] {
+                        4 => {
+                            let mut b = glw::base_reply();
+                            reads += 1;
+                            if reads == failed_read {
+                                if !corrupt {
+                                    return None;
+                                }
+                                b[3] ^= 1;
+                            }
+                            b
+                        }
+                        5 => config,
+                        6 => {
+                            writes += 1;
+                            return None;
+                        }
+                        _ => panic!(),
+                    };
+                    accept(&reply).then(|| reply.to_vec())
+                };
+                let mut initial = DeviceUpdate {
+                    lighting: Patch::Set(Lighting {
+                        profile: 0,
+                        effects: [0, 0],
+                        backlight: 0,
+                        indicator: 0,
+                    }),
+                    available: Some(OPERATIONS),
+                    ..Default::default()
+                };
+                initial.accept(&mut observations.lock(), 1);
+                let outcome = toggle(&mut exchange, request.command, &guard, &observations)
+                    .unwrap_or_else(Outcome::from);
+                assert_eq!(outcome.reply.unwrap_err(), expected);
+                assert_eq!(writes, usize::from(failed_read == 3));
+            }
+        }
+    }
 
     #[test]
     fn profile_switch_mismatch_and_ack_loss() {
