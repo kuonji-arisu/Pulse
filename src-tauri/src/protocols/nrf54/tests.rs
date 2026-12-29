@@ -507,17 +507,20 @@ fn verified_x_survives_only_until_y_is_dispatched() {
 #[test]
 fn revoked_edits_never_revive_after_recovery() {
     use crate::features::{dpi::EDITABLE, Grants, Operation};
-    for interrupt in [0, 1, 2] {
+    for interrupt in [0, 1, 2, 3] {
         let grants = Arc::new(Grants::default());
         let telemetry = Telemetry::new(&grants);
         telemetry.lock().set_available(EDITABLE);
-        let inspect = grants.lease(Operation::InspectStages);
+        let inspect = grants.lease(
+            Operation::InspectStages,
+            crate::features::AuthorizationOrder::next(),
+        );
         let mut writes = vec![];
         let mut device = mock(&mut writes, false);
         let base = device.config().unwrap().settings().base;
         let (r, _rx) = Request::new(DeviceCommand::Dpi(Action::Inspect));
-        let guard = Guard {
-            lease: grants.lease(Operation::SetDpi),
+        let mut guard = Guard {
+            lease: grants.lease(Operation::SetDpi, r.submitted),
             deadline: r.deadline,
             started: &r.started,
             caller: &r.reply,
@@ -532,8 +535,12 @@ fn revoked_edits_never_revive_after_recovery() {
                 .accept(&mut state, 1);
             }
         };
-        if interrupt == 0 {
-            revoke()
+        if interrupt == 0 || interrupt == 3 {
+            revoke();
+        }
+        if interrupt == 3 {
+            // Coordinator dispatch after recovery, with the original request.
+            guard.lease = grants.lease(Operation::SetDpi, r.submitted);
         }
         let mut channel = Channel(|packet: &[u8]| {
             if (interrupt == 1 && packet[4..6] == 0xc98u16.to_le_bytes())
@@ -556,6 +563,18 @@ fn revoked_edits_never_revive_after_recovery() {
         assert_eq!(writes.len(), usize::from(interrupt == 2));
         assert_eq!(guard.lease.strong_count(), 0);
         assert_eq!(inspect.strong_count(), 1);
-        assert_eq!(grants.lease(Operation::SetDpi).strong_count(), 1);
+        assert_eq!(
+            grants.lease(Operation::SetDpi, r.submitted).strong_count(),
+            0
+        );
+        assert_eq!(
+            grants
+                .lease(
+                    Operation::SetDpi,
+                    crate::features::AuthorizationOrder::next()
+                )
+                .strong_count(),
+            1
+        );
     }
 }

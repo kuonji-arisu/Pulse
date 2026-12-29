@@ -5,29 +5,58 @@ import type { Device, Lighting } from "../../devices";
 const props = defineProps<{ device: Device; lighting: Lighting }>();
 const busy = ref(false);
 const message = ref("");
+type Confirmation = Lighting & { changedSeq: number };
+const confirmed = ref<Confirmation>();
+const lighting = computed(() => confirmed.value ?? props.lighting);
+const mark = computed(
+  () => confirmed.value?.changedSeq ?? props.device.edits.lighting,
+);
 const on = computed(
-  () => props.lighting.backlight > 0 || props.lighting.indicator > 0,
+  () => lighting.value.backlight > 0 || lighting.value.indicator > 0,
 );
 const partial = computed(
-  () => on.value && (!props.lighting.backlight || !props.lighting.indicator),
+  () => on.value && (!lighting.value.backlight || !lighting.value.indicator),
 );
 watch(
   () => props.device.edits.lighting,
-  () => {
-    if (!busy.value) message.value = "";
+  (seq) => {
+    if (seq === null || (confirmed.value && seq >= confirmed.value.changedSeq))
+      confirmed.value = undefined;
   },
 );
+let binding = 0;
+watch([() => props.device.id, () => props.device.generation], () => {
+  binding++;
+  confirmed.value = undefined;
+  busy.value = false;
+  message.value = "";
+});
 async function toggle() {
-  const { id, generation, edits } = props.device;
-  if (busy.value || edits.lighting === null) return;
+  const { id, generation } = props.device;
+  const changedSeq = mark.value;
+  if (busy.value || changedSeq === null) return;
+  const active = binding;
   busy.value = true;
   message.value = "";
   try {
-    await deviceCommand(id, generation, {
-      kind: "setLight",
-      action: { enabled: !on.value, changedSeq: edits.lighting },
-    });
+    const { data } = await deviceCommand<{ kind: "light"; data: Confirmation }>(
+      id,
+      generation,
+      {
+        kind: "setLight",
+        action: { enabled: !on.value, changedSeq },
+      },
+    );
+    const snapshot = props.device.edits.lighting;
+    if (
+      active === binding &&
+      snapshot !== null &&
+      data.changedSeq > snapshot &&
+      data.changedSeq >= changedSeq
+    )
+      confirmed.value = data;
   } catch (error) {
+    if (active !== binding) return;
     message.value =
       error === "conflict"
         ? "灯光配置已变化，请检查后重试。"
@@ -35,7 +64,7 @@ async function toggle() {
           ? "未能确认灯光状态，请刷新设备。"
           : describeError(error, "无法调节灯光，请唤醒键盘后重试。");
   } finally {
-    busy.value = false;
+    if (active === binding) busy.value = false;
   }
 }
 </script>
@@ -60,7 +89,7 @@ async function toggle() {
         role="switch"
         aria-label="背光灯和指示灯"
         :aria-checked="on"
-        :disabled="busy || device.edits.lighting === null"
+        :disabled="busy || mark === null"
         @click="toggle"
       />
     </div>

@@ -4,7 +4,7 @@ use crate::core::observation::{Clock, Observed};
 use serde::Serialize;
 use std::sync::{Arc, Mutex, Weak};
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Operation {
     InspectStages,
@@ -41,26 +41,41 @@ pub struct Evidence {
     pub brightness: lighting::BrightnessMemory,
     grants: Weak<Grants>,
 }
+// Shared only by requests and newly issued grants.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub struct AuthorizationOrder(u64);
+impl AuthorizationOrder {
+    pub fn next() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+struct Grant {
+    since: AuthorizationOrder,
+    token: Arc<()>,
+}
 // Dispatch never takes the observation lock, which can span a bounded event send.
 #[derive(Default)]
-pub struct Grants(Mutex<Vec<(Operation, Arc<()>)>>);
+pub struct Grants(Mutex<std::collections::HashMap<Operation, Grant>>);
 impl Grants {
-    pub fn lease(&self, operation: Operation) -> Weak<()> {
+    pub fn lease(&self, operation: Operation, submitted: AuthorizationOrder) -> Weak<()> {
         self.0
             .lock()
             .unwrap()
-            .iter()
-            .find(|(op, _)| *op == operation)
-            .map(|(_, token)| Arc::downgrade(token))
+            .get(&operation)
+            .filter(|g| g.since < submitted)
+            .map(|g| Arc::downgrade(&g.token))
             .unwrap_or_default()
     }
     fn update(&self, ops: Operations) {
-        let mut tokens = self.0.lock().unwrap();
-        tokens.retain(|(op, _)| ops.contains(op));
+        let mut grants = self.0.lock().unwrap();
+        grants.retain(|op, _| ops.contains(op));
         for &op in ops {
-            if !tokens.iter().any(|(o, _)| *o == op) {
-                tokens.push((op, Arc::new(())))
-            }
+            grants.entry(op).or_insert_with(|| Grant {
+                since: AuthorizationOrder::next(),
+                token: Arc::new(()),
+            });
         }
     }
 }

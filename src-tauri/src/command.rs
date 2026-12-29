@@ -1,7 +1,7 @@
 //! Shared command transport. Only the adapter interprets device-specific parameters.
 use crate::{
     core::state::DeviceUpdate,
-    features::{dpi, Evidence},
+    features::{dpi, AuthorizationOrder, Evidence},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -103,6 +103,7 @@ impl From<CommandError> for Outcome {
 
 pub type Sender = oneshot::Sender<Reply>;
 pub struct Request {
+    pub submitted: AuthorizationOrder,
     pub command: DeviceCommand,
     pub reply: Sender,
     pub deadline: Instant,
@@ -110,9 +111,11 @@ pub struct Request {
 }
 impl Request {
     pub fn new(command: DeviceCommand) -> (Self, oneshot::Receiver<Reply>) {
+        let submitted = AuthorizationOrder::next();
         let (reply, rx) = oneshot::channel();
         (
             Self {
+                submitted,
                 command,
                 reply,
                 deadline: Instant::now() + Duration::from_secs(10),

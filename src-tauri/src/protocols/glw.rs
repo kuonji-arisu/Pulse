@@ -61,6 +61,10 @@ impl Config {
     pub fn valid_lighting(&self) -> bool {
         self.lighting.backlight <= 100 && self.lighting.indicator <= 100
     }
+    // The first effect selects the remembered level even though the patch starts at byte 9.
+    pub fn same_lighting_region(&self, other: &Self) -> bool {
+        self.raw[8..26] == other.raw[8..26]
+    }
     pub fn brightness_packet(&self, target: Lighting) -> Packet {
         // One bounded GLW patch. Copy the bytes between the two brightness fields unchanged.
         let mut p = frame(6, 64 * u16::from(self.lighting.profile) + 9, 17);

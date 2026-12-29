@@ -30,11 +30,10 @@ const status = computed(() =>
         "
         :device="status.device"
         :lighting="status.lighting"
-        :key="status.device.generation"
       />
       <DpiControl
         v-if="status.reporting && can(status.device, 'inspectStages')"
-        :key="status.device.generation"
+        :key="status.device.id + '/' + status.device.generation"
         :device="status.device"
       />
       <dl class="caption">

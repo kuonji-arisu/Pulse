@@ -65,7 +65,9 @@ fn simulated_light_uses_the_same_queue_and_lease() {
     data[16] = 1;
     data[32] = 2;
     let mut writes = vec![];
+    let mut operations = vec![];
     let mut exchange = |packet: &[u8], accept: &dyn Fn(&[u8]) -> bool| {
+        operations.push(packet[2]);
         let mut reply = match packet[2] {
             4 => glw::base_reply(),
             5 => data,
@@ -97,18 +99,33 @@ fn simulated_light_uses_the_same_queue_and_lease() {
             changed_seq: 1,
         })
     };
-    let (first, received) = Request::new(cmd());
+    use crate::features::Operation::{InspectStages, SetLight};
+    // The reader can revoke and recover while the coordinator still sees the old snapshot.
     let (expired, denied) = Request::new(cmd());
+    observations.lock().set_available(&[]);
+    observations
+        .lock()
+        .set_available(&[SetLight, InspectStages]);
+    let (first, received) = Request::new(cmd());
+    observations.lock().set_available(&[SetLight]);
     let op = first.command.operation();
     assert_eq!(
         registry.command_target(&registry.snapshot()[0].id, binding.generation, op),
         Some(binding)
     );
-    queue.send((first, grants.lease(op))).unwrap();
-    queue.send((expired, std::sync::Weak::new())).unwrap();
-    drop(queue);
+    let session = Session {
+        binding,
+        started: std::time::Instant::now(),
+        path: Default::default(),
+        wake: queue.clone(),
+        commands: queue,
+        grants,
+        worker: thread::spawn(|| {}),
+    };
+    session.dispatch(expired);
+    session.dispatch(first);
     serve(
-        rx,
+        rx.try_iter().flatten(),
         binding,
         &events,
         &observations,
@@ -116,7 +133,7 @@ fn simulated_light_uses_the_same_queue_and_lease() {
             g87_v2::toggle(&mut exchange, command, guard, obs).unwrap_or_else(Outcome::from)
         },
     );
-    for expected in [true, false] {
+    for expected in [false, true] {
         let Event::Completed(b, _, outcome, reply, wrote) = results.try_recv().unwrap() else {
             panic!()
         };
@@ -133,8 +150,10 @@ fn simulated_light_uses_the_same_queue_and_lease() {
         }
         reply.send(outcome.reply).unwrap();
     }
+    session.join();
     assert_eq!(observations.lock().lighting.value, Some(light));
     assert_eq!(writes, [(100, 100)]);
+    assert_eq!(operations, [4, 5, 4, 5, 4, 5, 6, 5, 4]);
     assert!(matches!(
         received.blocking_recv(),
         Ok(Ok(Response::Light(v))) if v.lighting==light

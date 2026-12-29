@@ -145,10 +145,17 @@ pub(crate) fn toggle(
     if target == previous {
         return Ok(result(current, Ok(Response::Light(target.into()))));
     }
-    let packet = current.brightness_packet(target);
     if glw::profile(exchange) != Some(profile) {
         return Err(Error::Conflict);
     }
+    let latest = glw::config(exchange, profile).ok_or(Error::Io)?;
+    if !latest.valid_lighting() {
+        return Err(Error::Invalid);
+    }
+    if !latest.same_lighting_region(&current) {
+        return Ok(result(latest, Err(Error::Conflict)));
+    }
+    let packet = latest.brightness_packet(target);
     {
         let state = obs.lock();
         cmd.check(&state)?;
@@ -159,7 +166,7 @@ pub(crate) fn toggle(
     if !actual.valid_lighting() || glw::profile(exchange) != Some(profile) {
         return Err(Error::Unconfirmed);
     }
-    let reply = if actual.lighting == target && actual.raw[10..25] == current.raw[10..25] {
+    let reply = if actual.lighting == target && actual.raw[10..25] == latest.raw[10..25] {
         Ok(Response::Light(target.into()))
     } else {
         Err(Error::Unconfirmed)
@@ -175,7 +182,15 @@ mod tests {
 
     #[test]
     fn profile_switch_mismatch_and_ack_loss() {
-        for (switched, ignored) in [(false, false), (false, true), (true, false)] {
+        for (switched, ignored, external) in [
+            (false, false, None),
+            (false, true, None),
+            (true, false, None),
+        ]
+        .into_iter()
+        .chain([8, 9, 15, 24, 25, 32].map(|index| (false, false, Some(index))))
+        {
+            let conflict = switched || external.is_some_and(|i| i != 32);
             let initial = Lighting {
                 profile: 1,
                 effects: [0, 12],
@@ -212,6 +227,11 @@ mod tests {
                 let mut b = match p[2] {
                     4 => {
                         reads += 1;
+                        if reads == 2 {
+                            if let Some(i) = external {
+                                data[8 + i] += 1;
+                            }
+                        }
                         let mut b = glw::base_reply();
                         if reads == 1 || !switched {
                             b.swap(10, 11)
@@ -236,8 +256,8 @@ mod tests {
             };
             let result =
                 toggle(&mut exchange, r.command, &guard, &obs).unwrap_or_else(Outcome::from);
-            assert_eq!(writes, usize::from(!switched));
-            if switched {
+            assert_eq!(writes, usize::from(!conflict));
+            if conflict {
                 assert_eq!(result.reply.unwrap_err(), Error::Conflict);
                 continue;
             }

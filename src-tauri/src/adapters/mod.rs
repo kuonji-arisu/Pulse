@@ -32,10 +32,18 @@ type Probe = fn(&DeviceInfo) -> Option<Adapter>;
 const PROBES: &[Probe] = &[vt3s_pro_v2::probe, g87_v2::probe];
 
 pub fn identify(info: &DeviceInfo) -> Option<Adapter> {
-    PROBES.iter().find_map(|probe| probe(info))
+    PROBES
+        .iter()
+        .find_map(|probe| probe(info))
+        .filter(Adapter::valid_channels)
 }
 
 impl Adapter {
+    fn valid_channels(&self) -> bool {
+        // A stream owns the reader continuously. Shared commands currently run only between queries.
+        !(self.acquisition.stream.is_some()
+            && matches!(self.execute, Some(CommandChannel::Shared(_))))
+    }
     pub fn profile(self) -> Profile {
         let poll_seconds = self.acquisition.policy.interval;
         Profile {
@@ -53,6 +61,27 @@ impl Adapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn channel_matrix() {
+        let keyboard = g87_v2::profile(0x3033).unwrap();
+        let mouse = vt3s_pro_v2::WIRELESS;
+        for (stream, query) in [(true, false), (false, true), (true, true)] {
+            for execute in [None, keyboard.execute, mouse.execute] {
+                let mut adapter = keyboard;
+                adapter.execute = execute;
+                if stream {
+                    adapter.acquisition.stream = mouse.acquisition.stream;
+                }
+                if !query {
+                    adapter.acquisition.query = None;
+                }
+                assert_eq!(
+                    adapter.valid_channels(),
+                    !stream || !matches!(execute, Some(CommandChannel::Shared(_)))
+                );
+            }
+        }
+    }
     #[test]
     #[ignore]
     fn hardware() {

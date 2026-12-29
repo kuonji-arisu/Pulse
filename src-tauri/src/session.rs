@@ -36,7 +36,9 @@ impl Session {
     }
     pub fn dispatch(&self, request: Request) {
         use std::sync::mpsc::TrySendError;
-        let lease = self.grants.lease(request.command.operation());
+        let lease = self
+            .grants
+            .lease(request.command.operation(), request.submitted);
         let job = (request, lease);
         match self.commands.try_send(Some(job)) {
             Ok(()) | Err(TrySendError::Full(None) | TrySendError::Disconnected(None)) => {}
