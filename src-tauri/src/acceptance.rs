@@ -651,7 +651,7 @@ fn receiver_dpi_readback() {
     let (request, _rx) = Request::new(DeviceCommand::Dpi(dpi::Action::Inspect));
     s.dispatch(request);
     loop {
-        if let Event::Completed(source, _, outcome, _) =
+        if let Event::Completed(source, _, outcome, _, _) =
             rx.recv_timeout(Duration::from_secs(10)).unwrap()
         {
             assert_eq!(source, binding);

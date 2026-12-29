@@ -1,7 +1,7 @@
 //! VT_nrf54L receiver, Windows HID collections. See docs/vt3s-pro-v2.md.
 use crate::{
     command::{CommandError as Error, Guard},
-    dpi::{Action, Settings},
+    dpi::{Action, Reading, Settings, Telemetry},
     session::Reports,
 };
 
@@ -108,15 +108,41 @@ impl Config {
         }
     }
 
-    fn observed(&self, error: Option<Error>) -> Readback {
+    fn reading(&self) -> Reading {
+        Reading {
+            profile: ((self.base - CONFIG_BASE) / STRIDE) as u8,
+            stage: self.active,
+            axes: self.stages[usize::from(self.active)],
+        }
+    }
+    fn observed(&self, stamp: Stamp, error: Option<Error>) -> Readback {
         Readback {
             settings: self.settings(),
+            reading: self.reading(),
+            sequence: stamp.sequence,
+            sampled_at: stamp.sampled_at,
             error,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Stamp {
+    sequence: u64,
+    sampled_at: u64,
+}
+impl Stamp {
+    fn begin(telemetry: &Telemetry) -> Self {
+        Self {
+            sequence: telemetry.sequence(),
+            sampled_at: crate::session::timestamp(),
         }
     }
 }
 #[derive(Debug)]
 pub struct Readback {
+    pub reading: Reading,
+    pub sequence: u64,
+    pub sampled_at: u64,
     pub settings: Settings,
     pub error: Option<Error>,
 }
@@ -133,25 +159,44 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
             }
             (self.0)(packet)
         });
-        guarded.apply(action)
+        guarded.apply(action, guard.telemetry)
     }
-    fn apply(&mut self, action: Action) -> Result<Readback> {
+    fn check_target(&mut self, config: &Config, stamp: Stamp, telemetry: &Telemetry) -> Result<()> {
+        let reading = config.reading();
+        if self.read(PROFILE, 1)?[4] != reading.profile
+            || self.read(config.base + CURRENT, 1)?[4] != reading.stage
+            || telemetry.lock().conflicts(stamp.sequence, reading)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    fn verify(&mut self, expected: &Config, telemetry: &Telemetry) -> Result<Readback> {
+        let stamp = Stamp::begin(telemetry);
+        let actual = self.config().map_err(|_| Error::Unconfirmed)?;
+        Ok(actual.observed(stamp, (&actual != expected).then_some(Error::Unconfirmed)))
+    }
+
+    fn apply(&mut self, action: Action, telemetry: &Telemetry) -> Result<Readback> {
+        let stamp = Stamp::begin(telemetry);
         let mut expected = self.config()?;
         let current = expected.settings();
         match action {
-            Action::Inspect => return Ok(expected.observed(None)),
+            Action::Inspect => return Ok(expected.observed(stamp, None)),
             Action::Set { revision, .. } | Action::Select { revision, .. }
                 if revision != current.revision =>
             {
-                return Ok(expected.observed(Some(Error::Conflict)))
+                return Ok(expected.observed(stamp, Some(Error::Conflict)))
             }
             Action::Select { index, .. } => {
                 if usize::from(index) >= expected.stages.len() {
                     return Err(Error::Invalid);
                 }
                 if index == expected.active {
-                    return Ok(expected.observed(None));
+                    return Ok(expected.observed(stamp, None));
                 }
+                self.check_target(&expected, stamp, telemetry)?;
                 expected.active = index;
                 // An ACK may be lost after a successful write. Verify without retrying.
                 let _ = self.write(expected.base + CURRENT, &[index]);
@@ -163,25 +208,39 @@ impl<F: FnMut(&[u8]) -> Result<[u8; 33]>> Channel<F> {
                 let index = usize::from(expected.active);
                 let old = expected.stages[index];
                 if old == [value; 2] {
-                    return Ok(expected.observed(None));
+                    return Ok(expected.observed(stamp, None));
                 }
+                self.check_target(&expected, stamp, telemetry)?;
                 let offset = expected.base + 2 * u16::from(expected.active);
                 for (axis, address) in [X, Y].into_iter().enumerate() {
                     if old[axis] == value {
                         continue;
                     }
+                    if axis == 1 && old[0] != value {
+                        let latest = telemetry.lock();
+                        let mut target = expected.reading();
+                        target.axes = [value; 2];
+                        if latest.conflicts(stamp.sequence, expected.reading())
+                            && latest.reading != Some(target)
+                        {
+                            drop(latest);
+                            let mut actual = self.verify(&expected, telemetry)?;
+                            actual.error = Some(Error::Unconfirmed);
+                            return Ok(actual);
+                        }
+                    }
                     expected.stages[index][axis] = value;
                     if self.write(offset + address, &value.to_le_bytes()).is_err() {
-                        let actual = self.config().map_err(|_| Error::Unconfirmed)?;
-                        if actual != expected {
-                            return Ok(actual.observed(Some(Error::Unconfirmed)));
+                        let verified = self.verify(&expected, telemetry)?;
+                        // Only an outstanding Y write can invalidate this complete readback.
+                        if verified.error.is_some() || axis == 1 || old[1] == value {
+                            return Ok(verified);
                         }
                     }
                 }
             }
         }
-        let actual = self.config().map_err(|_| Error::Unconfirmed)?;
-        Ok(actual.observed((actual != expected).then_some(Error::Unconfirmed)))
+        self.verify(&expected, telemetry)
     }
 }
 #[cfg(test)]
@@ -235,6 +294,7 @@ mod tests {
         let lease = Arc::new(());
         let (request, _rx) = Request::new(DeviceCommand::Dpi(action));
         let guard = Guard {
+            telemetry: &Default::default(),
             lease: Arc::downgrade(&lease),
             deadline: request.deadline,
             started: &request.started,
@@ -364,6 +424,7 @@ mod tests {
         let mut lease = Some(Arc::new(()));
         let (request, _rx) = Request::new(DeviceCommand::Dpi(Action::Inspect));
         let guard = Guard {
+            telemetry: &Default::default(),
             lease: Arc::downgrade(lease.as_ref().unwrap()),
             deadline: request.deadline,
             started: &request.started,
@@ -387,5 +448,159 @@ mod tests {
         assert_eq!(outcome.unwrap_err(), Error::Unconfirmed);
         drop(device);
         assert_eq!(writes.len(), 1);
+    }
+
+    #[test]
+    fn physical_switch_after_active_read_cancels_before_first_write() {
+        for changed in [PROFILE, 0xc98] {
+            let mut writes = vec![];
+            let mut device = mock(&mut writes, false);
+            let revision = device.config().unwrap().settings().revision;
+            let mut read_stage = false;
+            let mut channel = Channel(|packet: &[u8]| {
+                let mut response = (device.0)(packet)?;
+                let address = u16::from_le_bytes([packet[4], packet[5]]);
+                if read_stage && address == changed {
+                    response[4] = 0;
+                }
+                read_stage |= address == 0xc98;
+                Ok(response)
+            });
+            let result = run(
+                &mut channel,
+                Action::Set {
+                    revision,
+                    value: 810,
+                },
+            );
+            assert_eq!(result.reply.unwrap_err(), Error::Conflict);
+            drop(device);
+            assert!(writes.is_empty());
+        }
+    }
+
+    #[test]
+    fn report_switch_with_same_dpi_prevents_write() {
+        let mut writes = vec![];
+        let mut device = mock(&mut writes, false);
+        let config = device.config().unwrap();
+        let telemetry = Telemetry::default();
+        let mut report = config.reading();
+        telemetry.lock().record(report);
+        let mut channel = Channel(|packet: &[u8]| {
+            report.stage = 0;
+            telemetry.lock().record(report);
+            (device.0)(packet)
+        });
+        let action = Action::Set {
+            revision: config.settings().revision,
+            value: 810,
+        };
+        assert_eq!(
+            channel.apply(action, &telemetry).unwrap_err(),
+            Error::Conflict
+        );
+        drop(device);
+        assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn lost_final_ack_uses_first_complete_readback() {
+        let mut writes = vec![];
+        let mut device = mock(&mut writes, false);
+        let revision = device.config().unwrap().settings().revision;
+        let mut reads = None;
+        let mut channel = Channel(|packet: &[u8]| {
+            if let Some(n) = &mut reads {
+                *n += 1;
+                if *n > 6 {
+                    return Err(Error::Io);
+                }
+            }
+            let response = (device.0)(packet);
+            if packet[2] == WRITE && packet[4] == 0xca {
+                reads = Some(0);
+                return Err(Error::Io);
+            }
+            response
+        });
+        let result = run(
+            &mut channel,
+            Action::Set {
+                revision,
+                value: 810,
+            },
+        );
+        assert!(result.reply.is_ok());
+        assert_eq!(result.observation.unwrap().dpi, Patch::Set(810));
+        assert_eq!(reads, Some(6));
+        drop(device);
+        assert_eq!(writes.len(), 2);
+    }
+
+    #[test]
+    fn physical_switch_after_x_stops_y_and_keeps_new_stage() {
+        let mut writes = vec![];
+        let mut device = mock(&mut writes, false);
+        let initial = device.config().unwrap();
+        let telemetry = Telemetry::default();
+        telemetry.lock().record(initial.reading());
+        let mut switched = false;
+        let mut channel = Channel(|packet: &[u8]| {
+            let result = (device.0)(packet);
+            if packet[2] == WRITE {
+                switched = true;
+                telemetry.lock().record(Reading {
+                    stage: 0,
+                    profile: 1,
+                    axes: [400; 2],
+                });
+                return Ok([1; 33]);
+            }
+            let mut reply = result?;
+            if switched && packet[4] == 0x98 {
+                reply[4] = 0;
+            }
+            Ok(reply)
+        });
+        let action = Action::Set {
+            revision: initial.settings().revision,
+            value: 810,
+        };
+        let result = channel.apply(action, &telemetry).unwrap();
+        assert_eq!(result.error, Some(Error::Unconfirmed));
+        assert_eq!(result.reading.stage, 0);
+        assert_eq!(result.reading.axes, [400, 400]);
+        drop(device);
+        assert_eq!(writes.len(), 1);
+    }
+
+    #[test]
+    fn reports_of_the_edit_itself_do_not_abort_the_second_axis() {
+        for axes in [[810, 800], [810, 810]] {
+            let mut writes = vec![];
+            let mut device = mock(&mut writes, false);
+            let initial = device.config().unwrap();
+            let telemetry = Telemetry::default();
+            telemetry.lock().record(initial.reading());
+            let mut channel = Channel(|packet: &[u8]| {
+                if packet[2] == WRITE && packet[4] == 0x8a {
+                    telemetry.lock().record(Reading {
+                        axes,
+                        ..initial.reading()
+                    });
+                }
+                (device.0)(packet)
+            });
+            let action = Action::Set {
+                revision: initial.settings().revision,
+                value: 810,
+            };
+            let result = channel.apply(action, &telemetry).unwrap();
+            assert_eq!(result.error, None);
+            assert_eq!(result.reading.axes, [810, 810]);
+            drop(device);
+            assert_eq!(writes.len(), 2);
+        }
     }
 }

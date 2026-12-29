@@ -26,7 +26,9 @@ pub enum Event {
         std::sync::Weak<()>,
         command::Outcome,
         command::Sender,
+        bool,
     ),
+    Acknowledge(u64),
     Topology,
     PreferencesChanged,
     Removed(String, Instant),
@@ -38,10 +40,48 @@ pub enum Event {
 #[derive(Default)]
 struct Monitor {
     registry: Registry,
+    warnings: Warnings,
     sessions: HashMap<EndpointId, Session>,
     retiring: HashMap<EndpointId, JoinHandle<()>>,
 }
+// Coalesce unresolved edits into one process-local notice. A reused HID path
+// never identifies the mouse that was being edited.
+#[derive(Default)]
+struct Warnings {
+    revision: u64,
+    pending: Option<u64>,
+}
+impl Warnings {
+    fn raise(&mut self) {
+        self.revision += 1;
+        self.pending = Some(self.revision);
+    }
+    fn acknowledge(&mut self, id: u64) {
+        if self.pending == Some(id) {
+            self.pending = None;
+        }
+    }
+}
 impl Monitor {
+    fn complete(
+        &mut self,
+        binding: Binding,
+        live: bool,
+        mut outcome: command::Outcome,
+        wrote: bool,
+    ) -> (Option<Commit>, command::Reply) {
+        if !live || !self.registry.accepts_result(binding) {
+            outcome = CommandError::Unavailable.into();
+        }
+        if wrote && outcome.reply.is_err() {
+            outcome.reply = Err(CommandError::Unconfirmed);
+            self.warnings.raise();
+        }
+        let commit = outcome
+            .observation
+            .and_then(|u| self.registry.commit(binding, u, outcome.sampled_at));
+        (commit, outcome.reply)
+    }
     fn dispatch(&self, id: &DeviceId, generation: u64, request: command::Request) {
         let session = self
             .registry
@@ -132,7 +172,7 @@ pub enum Discovery {
 pub fn run(
     tx: SyncSender<Event>,
     rx: Receiver<Event>,
-    mut publish: impl FnMut(Vec<Device>, Option<Commit>, Discovery) -> Option<Instant>,
+    mut publish: impl FnMut(Vec<Device>, Option<Commit>, Discovery, Option<u64>) -> Option<Instant>,
 ) {
     let watch = Watch::start(tx.clone());
     let fallback = Duration::from_secs(if watch.is_some() { 120 } else { 10 });
@@ -143,7 +183,12 @@ pub fn run(
     loop {
         let now = Instant::now();
         if next_publish.is_some_and(|at| at <= now) {
-            next_publish = publish(monitor.registry.snapshot(), None, discovery);
+            next_publish = publish(
+                monitor.registry.snapshot(),
+                None,
+                discovery,
+                monitor.warnings.pending,
+            );
         }
         let remaining = next_publish
             .map_or(deadline, |at| deadline.min(at))
@@ -158,18 +203,16 @@ pub fn run(
                 monitor.dispatch(&id, generation, request);
                 continue;
             }
-            Ok(Event::Completed(binding, lease, outcome, reply)) => {
-                if lease.upgrade().is_none() || !monitor.registry.accepts_result(binding) {
-                    let _ = reply.send(Err(CommandError::Unavailable));
-                    continue;
-                }
-                let commit = outcome.observation.and_then(|u| {
-                    monitor
-                        .registry
-                        .commit(binding, u, crate::session::timestamp())
-                });
-                let _ = reply.send(outcome.reply);
-                if commit.is_none() {
+            Ok(Event::Acknowledge(id)) => {
+                monitor.warnings.acknowledge(id);
+                None
+            }
+            Ok(Event::Completed(binding, lease, outcome, reply, wrote)) => {
+                let (commit, result) =
+                    monitor.complete(binding, lease.upgrade().is_some(), outcome, wrote);
+                let warn = matches!(result, Err(CommandError::Unconfirmed));
+                let _ = reply.send(result);
+                if commit.is_none() && !warn {
                     continue;
                 }
                 commit
@@ -223,7 +266,12 @@ pub fn run(
                 deadline = Instant::now() + delay;
                 if changed || next != discovery {
                     discovery = next;
-                    next_publish = publish(monitor.registry.snapshot(), None, discovery);
+                    next_publish = publish(
+                        monitor.registry.snapshot(),
+                        None,
+                        discovery,
+                        monitor.warnings.pending,
+                    );
                 }
                 if let Ok(Event::Refresh(reply)) = event {
                     // The caller may already have closed its panel.
@@ -232,6 +280,45 @@ pub fn run(
                 continue;
             }
         };
-        next_publish = publish(monitor.registry.snapshot(), commit, discovery);
+        next_publish = publish(
+            monitor.registry.snapshot(),
+            commit,
+            discovery,
+            monitor.warnings.pending,
+        );
     }
+}
+
+#[test]
+fn retired_write_retains_warning_without_touching_replacement() {
+    use crate::adapters::vt3s_pro_v2::WIRELESS;
+    let mut m = Monitor::default();
+    let route = Route {
+        endpoint: EndpointId::from_path(b"receiver"),
+        address: None,
+    };
+    let old = m.registry.bind(route, WIRELESS.profile(), None);
+    let new = m.registry.bind(route, WIRELESS.profile(), None);
+    let (_, reply) = m.complete(old, false, CommandError::Unavailable.into(), false);
+    assert_eq!(reply.unwrap_err(), CommandError::Unavailable);
+    assert_eq!(m.warnings.pending, None);
+    let outcome = command::Outcome {
+        observation: Some(DeviceUpdate {
+            dpi: crate::core::state::Patch::Set(810),
+            ..Default::default()
+        }),
+        ..CommandError::Unconfirmed.into()
+    };
+    let (commit, reply) = m.complete(old, false, outcome, true);
+    assert!(commit.is_none());
+    assert_eq!(reply.unwrap_err(), CommandError::Unconfirmed);
+    let warning = m.warnings.pending.unwrap();
+    let d = &m.registry.snapshot()[0];
+    assert_eq!(d.generation, new.generation);
+    assert!(d.samples.dpi.is_none());
+    m.warnings.raise();
+    m.warnings.acknowledge(warning);
+    assert!(m.warnings.pending.is_some());
+    m.warnings.acknowledge(m.warnings.pending.unwrap());
+    assert_eq!(m.warnings.pending, None);
 }

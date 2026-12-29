@@ -8,11 +8,14 @@ Pulse listens on usage page 0xFF00, usage 2. The [parser](../src-tauri/src/proto
 | --- | --- | --- |
 | 0 | 07 | Report ID |
 | 1 | 40 | Low nibble 0 indicates the receiver |
+| 2 | 01 | Active stage index 1 |
 | 3–4 | 20 03 | X sensitivity, 800 DPI, little endian |
+| 5–6 | 20 03 | Y sensitivity, 800 DPI, little endian |
 | 7 | 01 | Discharging. 02 indicates charging |
 | 8 | 30 | 48 percent |
+| 12 | 00 | Active profile index 0 |
 
-Offline replay through AHUB's report 7 parser also returned Y sensitivity of 800 DPI, stage index 1, profile 0, scan code 6, report rate code 130, sensor mode 5, wireless flag 1, signal code 64 and mouse PID 0x46A6. Stage, Y and profile are at offsets 2, 5–6 and 12 respectively. Pulse does not decode the extra fields or infer rates in Hz from those codes.
+Pulse uses the profile, stage and both axes to check for concurrent edits. The panel displays X sensitivity. Offline replay through AHUB's report 7 parser also returned scan code 6, report rate code 130, sensor mode 5, wireless flag 1, signal code 64 and mouse PID 0x46A6. Pulse does not infer rates in Hz from those codes.
 
 No dedicated battery request has been verified for this model. Refresh rescans and leaves the listener running. Whether reading configuration shortens the wait for a status report remains untested.
 
@@ -41,4 +44,10 @@ On the 0x14A6 receiver, usage 2 only exposes report 7. Usage 14 accepts a 33-byt
 
 The physical test read profile 0 and stage index 1, changed both values from 800 to 810, read back 810 on both axes, restored 800 and compared all seven enabled stages with the original configuration. One write reported an I/O error despite successful readback. The final session read confirmed 400, 800, 1200, 1600, 3200, 6400 and 40000 DPI with stage index 1 active.
 
-Stage selection has simulation coverage only. Cable and Bluetooth writes, persistence across power cycles and report timing remain unverified. The two axis writes are independent. If readback fails, inspect the device again before applying another change.
+Stage selection has simulation coverage only. Cable and Bluetooth writes, persistence across power cycles and report timing remain unverified.
+
+## DPI consistency requirements
+
+Recheck the profile and active stage immediately before the first write. Two stages can share the same DPI. A battery change or a repeat of the same profile, stage and sensitivity leaves the edit valid. A stage or profile change requires a conflict check even when sensitivity is unchanged. After a stage selection, a report matching the requested stage in the same profile is expected. Report 7 alone cannot verify all enabled stages.
+
+The receiver writes X and Y independently. A physical button press can race the final check, and disconnecting after X can leave 810 × 800 DPI. Pulse cannot guarantee atomic updates. Do not retry or roll back blindly. If an ACK is lost, reuse a complete matching readback when no further write or conflict intervenes. If the result remains uncertain, warn the user to reread both axes before editing again.

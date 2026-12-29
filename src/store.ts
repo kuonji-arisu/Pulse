@@ -42,7 +42,18 @@ export const usePanelStore = defineStore("panel", () => {
     devices: [],
     discovery: "starting",
     failedAlerts: [],
+    writeWarning: null,
   });
+  const writeWarning = computed(() => snapshot.value.writeWarning);
+  async function acknowledgeWrite() {
+    const id = writeWarning.value;
+    if (id == null) return;
+    try {
+      await bridge.acknowledgeWrite(id);
+    } catch (e) {
+      panelError.value = bridge.describeError(e, "无法关闭提醒，请重试。");
+    }
+  }
   const devices = computed(() => snapshot.value.devices);
   const discovery = computed(() => snapshot.value.discovery);
   const failedAlerts = computed(() =>
@@ -120,6 +131,8 @@ export const usePanelStore = defineStore("panel", () => {
     theme,
     discovery,
     failedAlerts,
+    writeWarning,
+    acknowledgeWrite,
     loadError,
     panelError,
     preferences,

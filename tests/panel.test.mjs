@@ -11,6 +11,7 @@ const snapshot = {
   devices: [],
   discovery: "ready",
   failedAlerts: [],
+  writeWarning: null,
 };
 const device = {
   id: "a",
@@ -79,6 +80,21 @@ test("initial scan, empty list and failed discovery have distinct views", async 
   assert.match(html, /自动重试/);
   assert.match(html, /Demo/);
   assert.doesNotMatch(html, /未检测到支持/);
+});
+test("unconfirmed edits survive a new panel without assigning the warning to a device", async (t) => {
+  const pending = { ...snapshot, writeWarning: 5 };
+  globalThis.testInvoke = async () => pending;
+  await store.load();
+  assert.match(await home(), /原鼠标/);
+  const ack = t.mock.fn(async () => {});
+  globalThis.testInvoke = ack;
+  await store.acknowledgeWrite();
+  assert.deepEqual(ack.mock.calls[0].arguments, [
+    "acknowledge_write",
+    { id: 5 },
+  ]);
+  store.apply(snapshot);
+  assert.doesNotMatch(await home(), /原鼠标/);
 });
 test("details keep last samples and explain recovery", async () => {
   for (const [connection, reason] of Object.entries({

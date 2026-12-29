@@ -60,12 +60,16 @@ pub type Reply = Result<Response, CommandError>;
 #[derive(Debug)]
 pub struct Outcome {
     pub reply: Reply,
+    pub sequence: u64,
+    pub sampled_at: u64,
     pub observation: Option<DeviceUpdate>,
 }
 impl From<CommandError> for Outcome {
     fn from(error: CommandError) -> Self {
         Self {
             reply: Err(error),
+            sequence: 0,
+            sampled_at: 0,
             observation: None,
         }
     }
@@ -95,6 +99,7 @@ impl Request {
 }
 
 pub struct Guard<'a> {
+    pub telemetry: &'a dpi::Telemetry,
     pub lease: Weak<()>,
     pub deadline: Instant,
     pub started: &'a AtomicBool,
@@ -173,6 +178,7 @@ mod tests {
         let lease = Arc::new(());
         let (request, rx) = Request::new(DeviceCommand::Dpi(dpi::Action::Inspect));
         let mut guard = Guard {
+            telemetry: &Default::default(),
             lease: Arc::downgrade(&lease),
             caller: &request.reply,
             started: &request.started,
@@ -192,6 +198,7 @@ mod tests {
         let lease = Arc::new(());
         let (request, rx) = Request::new(DeviceCommand::Dpi(dpi::Action::Inspect));
         let guard = Guard {
+            telemetry: &Default::default(),
             lease: Arc::downgrade(&lease),
             caller: &request.reply,
             started: &request.started,

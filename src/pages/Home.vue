@@ -8,6 +8,13 @@ const router = useRouter();
 </script>
 <template>
   <div class="cards scroll">
+    <div v-if="store.writeWarning" class="notice caption" role="alert">
+      有 DPI 修改未能确认，请在原鼠标上重新读取档位。<button
+        @click="store.acknowledgeWrite"
+      >
+        知道了
+      </button>
+    </div>
     <div
       v-if="store.discovery === 'failed'"
       class="empty caption surface"

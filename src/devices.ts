@@ -49,6 +49,7 @@ export interface PanelSnapshot {
   devices: Snapshot;
   discovery: "starting" | "ready" | "failed";
   failedAlerts: string[];
+  writeWarning: number | null;
 }
 
 export function deviceHint(

@@ -66,8 +66,11 @@ pub(crate) fn observed(readback: nrf54::Readback) -> Outcome {
     let settings = readback.settings;
     let value = settings.stages[usize::from(settings.active)];
     Outcome {
+        sequence: readback.sequence,
+        sampled_at: readback.sampled_at,
         observation: Some(DeviceUpdate {
             dpi: Patch::Set(value),
+            dpi_reading: Some(readback.reading),
             ..Default::default()
         }),
         reply: match readback.error {
@@ -82,7 +85,8 @@ fn parse(bytes: &[u8]) -> Option<DeviceUpdate> {
     Some(DeviceUpdate {
         level: Patch::Set(status.level),
         charging: Patch::Set(status.charging),
-        dpi: Patch::Set(status.dpi),
+        dpi: Patch::Set(status.dpi.axes[0]),
+        dpi_reading: Some(status.dpi),
         commands_available: Some(status.link == 0),
         link: Some(match status.link {
             0 => "2.4 GHz",

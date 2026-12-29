@@ -2,11 +2,12 @@
 mod reports;
 use crate::{
     adapters::{Adapter, Mode},
-    command::{CommandError, Guard, Request},
+    command::{CommandError, Guard, Outcome, Request},
     core::{
         identity::Binding,
         state::{Connection, DeviceUpdate},
     },
+    dpi::Telemetry,
     monitor::Event,
 };
 use hidapi::{DeviceInfo, HidApi, HidDevice};
@@ -81,12 +82,14 @@ impl Session {
                 return;
             }
             // The response collections are independent of the blocking telemetry reader.
+            let telemetry = &Telemetry::default();
             thread::scope(|scope| {
                 if let Some(execute) = adapter.execute {
                     let (api, info, tx) = (api.clone(), info.clone(), tx.clone());
                     scope.spawn(move || {
                         for (request, lease) in requests {
                             let guard = Guard {
+                                telemetry,
                                 lease: lease.clone(),
                                 deadline: request.deadline,
                                 started: &request.started,
@@ -96,8 +99,18 @@ impl Session {
                                 Ok(()) => execute(&api, &info, request.command, &guard),
                                 Err(error) => error.into(),
                             };
+                            let wrote = request.started.load(std::sync::atomic::Ordering::Acquire);
+                            // Serialize observation checks and enqueueing with the stream reader.
+                            let mut latest = telemetry.lock();
+                            let result = reconcile(&mut latest, result, wrote);
                             if tx
-                                .send(Event::Completed(binding, lease, result, request.reply))
+                                .send(Event::Completed(
+                                    binding,
+                                    lease,
+                                    result,
+                                    request.reply,
+                                    wrote,
+                                ))
                                 .is_err()
                             {
                                 break;
@@ -105,7 +118,7 @@ impl Session {
                         }
                     });
                 }
-                run(api, info, adapter.mode, binding, rx, tx)
+                run(api, info, adapter.mode, binding, rx, tx, telemetry)
             })
         });
         Self {
@@ -175,6 +188,22 @@ pub fn timestamp() -> u64 {
         .as_secs()
 }
 
+fn reconcile(latest: &mut crate::dpi::Latest, mut outcome: Outcome, wrote: bool) -> Outcome {
+    if let Some(reading) = outcome.observation.and_then(|u| u.dpi_reading) {
+        if latest.conflicts(outcome.sequence, reading) {
+            return if wrote {
+                CommandError::Unconfirmed
+            } else {
+                CommandError::Conflict
+            }
+            .into();
+        }
+        latest.record(reading);
+        outcome.sampled_at = outcome.sampled_at.max(latest.report_time);
+    }
+    outcome
+}
+
 fn run(
     api: Arc<HidApi>,
     info: DeviceInfo,
@@ -182,10 +211,16 @@ fn run(
     binding: Binding,
     rx: Receiver<()>,
     tx: SyncSender<Event>,
+    telemetry: &Telemetry,
 ) {
     let mut backoff = PollBackoff::default();
-    let send = |update| {
+    let send = |update: DeviceUpdate| {
+        let mut latest = telemetry.lock();
         let time = timestamp();
+        if let Some(reading) = update.dpi_reading {
+            latest.record(reading);
+            latest.report_time = time;
+        }
         tx.send(Event::Sample(binding, update, time)).is_ok()
     };
     loop {
@@ -273,4 +308,61 @@ fn poll_backoff_is_bounded_and_resets_on_success() {
     );
     assert_eq!(retry.delay(180, true), 180);
     assert_eq!([(); 4].map(|_| retry.delay(30, false)), [10, 30, 30, 30]);
+}
+
+#[test]
+fn stream_and_command_observations_are_ordered_by_dpi_context() {
+    use crate::{
+        command::CommandError::*,
+        dpi::{Latest, Reading},
+    };
+    let original = Reading {
+        profile: 0,
+        stage: 1,
+        axes: [800, 800],
+    };
+    let mut latest = Latest::default();
+    latest.record(original);
+    let sequence = latest.sequence;
+    let completion = |reading| Outcome {
+        sequence,
+        sampled_at: 100,
+        observation: Some(DeviceUpdate {
+            dpi_reading: Some(reading),
+            ..Default::default()
+        }),
+        reply: Err(Invalid),
+    };
+    latest.record(original);
+    assert_eq!(latest.sequence, sequence);
+    for new in [
+        Reading {
+            stage: 0,
+            axes: [400; 2],
+            ..original
+        },
+        Reading {
+            stage: 2,
+            ..original
+        },
+        Reading {
+            profile: 1,
+            ..original
+        },
+    ] {
+        latest.record(new);
+        let stale = reconcile(&mut latest, completion(original), false);
+        assert_eq!(stale.reply.unwrap_err(), Conflict);
+        assert!(stale.observation.is_none());
+        assert_eq!(latest.reading, Some(new));
+        assert_eq!(
+            reconcile(&mut latest, completion(original), true)
+                .reply
+                .unwrap_err(),
+            Unconfirmed
+        );
+        assert!(reconcile(&mut latest, completion(new), true)
+            .observation
+            .is_some());
+    }
 }

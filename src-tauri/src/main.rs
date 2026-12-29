@@ -23,6 +23,7 @@ struct Snapshot {
     version: u64,
     devices: Vec<Device>,
     discovery: Discovery,
+    write_warning: Option<u64>,
     failed_alerts: Vec<core::identity::DeviceId>,
 }
 
@@ -33,6 +34,13 @@ struct State {
 #[tauri::command]
 fn snapshot(state: tauri::State<State>) -> Snapshot {
     state.snapshot.lock().unwrap().as_ref().clone()
+}
+#[tauri::command]
+fn acknowledge_write(state: tauri::State<State>, id: u64) -> Result<(), &'static str> {
+    state
+        .tx
+        .try_send(Event::Acknowledge(id))
+        .map_err(|_| "busy")
 }
 #[tauri::command]
 async fn refresh(state: tauri::State<'_, State>) -> Result<(), String> {
@@ -72,6 +80,7 @@ impl Publisher {
         devices: Vec<Device>,
         commit: Option<core::Commit>,
         discovery: Discovery,
+        write_warning: Option<u64>,
     ) -> Option<std::time::Instant> {
         let state = a.state::<State>();
         let prefs = a.state::<settings::Settings>();
@@ -83,6 +92,7 @@ impl Publisher {
             .collect();
         let mut cache = state.snapshot.lock().unwrap();
         let immediate = commit.as_ref().is_none_or(core::Commit::requires_snapshot)
+            || cache.write_warning != write_warning
             || cache.failed_alerts != failed_alerts
             || cache.discovery != discovery;
         let next = Arc::new(Snapshot {
@@ -90,6 +100,7 @@ impl Publisher {
             devices,
             discovery,
             failed_alerts,
+            write_warning,
         });
         *cache = next.clone();
         drop(cache);
@@ -120,6 +131,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            acknowledge_write,
             refresh,
             command::device_command,
             settings::preferences,
@@ -138,8 +150,8 @@ fn main() {
             let a = app.handle().clone();
             std::thread::spawn(move || {
                 let mut publisher = Publisher::default();
-                monitor::run(tx, rx, |devices, commit, discovery| {
-                    publisher.publish(&a, devices, commit, discovery)
+                monitor::run(tx, rx, |devices, commit, discovery, warning| {
+                    publisher.publish(&a, devices, commit, discovery, warning)
                 })
             });
             Ok(())

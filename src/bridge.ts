@@ -26,6 +26,8 @@ export function describeError(error: unknown, fallback: string) {
 
 export const panel = getCurrentWindow();
 export const snapshot = () => invoke<PanelSnapshot>("snapshot");
+export const acknowledgeWrite = (id: number) =>
+  invoke<void>("acknowledge_write", { id });
 export const refresh = () => invoke<void>("refresh");
 export interface DpiSettings {
   revision: string;

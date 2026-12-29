@@ -59,6 +59,14 @@ Route explicit device actions through [DeviceCommand](src-tauri/src/command.rs).
 
 For [DPI](src-tauri/src/dpi.rs), the revision covers profile, selected stage and both axes of each enabled stage. The receiver adapter enables edits only on a reported 2.4 GHz link. The UI exposes one value and invalidates an editor that conflicts with newer telemetry. The [protocol notes](docs/vt3s-pro-v2.md) describe partial writes and physical verification.
 
+### Command consistency requirements
+
+1. **Order observations within a binding.** Compare the fields a command depends on at the point they were read. A late completion must never overwrite a newer conflicting report. Arrival order alone cannot identify the cause of a report. Ignore unrelated fields and identical repeats. An expected change after a write is compatible with that write but cannot confirm the entire edit.
+2. **Preserve write uncertainty.** Reject a known conflict before the first write with `Conflict`. If the binding is lost before writing, return `Unavailable`. Once a write may have reached hardware, return `Unconfirmed` if verification is incomplete, even after retirement. Reject stale device data independently of the warning.
+3. **Reuse verified readback.** A complete readback after the last write remains sufficient until another write or conflicting observation. Keep the last reliable observation even if a later exchange fails. Never present a pre-write sample as confirmation.
+
+Rust must retain unresolved warnings in memory across panel destruction and session retirement. A warning belongs to the original operation. Associate it with a reconnected device only when identity is reliable. Otherwise keep it as an unassigned warning. Pulse groups unassigned DPI warnings in a single home notice until acknowledged or the process exits. Acknowledging an older notice cannot dismiss a newer one.
+
 ## Capabilities and state
 
 Keep four questions independent.
